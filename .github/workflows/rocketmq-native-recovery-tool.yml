@@ -1,29 +1,29 @@
-name: F07 hosted containerd overlayfs qualification
+name: QS capacity public dependency startup
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  qualification:
-    if: github.ref == 'refs/heads/codex/f07-r03-hosted-overlayfs-20261130'
+  public-startup:
+    if: github.ref == 'refs/heads/codex/qs-capacity-public-startup-20261130'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Qualify the exact Docker version on a disposable Linux VM
+      - name: Start the four pinned images on a hosted x64 runner
         run: |
           set -euo pipefail
           umask 077
-          python3 -B scripts/rocketmq/f07_r03_hosted_qualification.py > qualification.json 2> qualification.stderr
-          cat qualification.json
+          python3 -B scripts/rocketmq/qs_capacity_hosted_public.py > startup.json 2> startup.stderr
+          cat startup.json
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: f07-r03-overlayfs-${{ github.sha }}
+          name: qs-capacity-public-startup-${{ github.sha }}
           path: |
-            qualification.json
-            qualification.stderr
+            startup.json
+            startup.stderr
           if-no-files-found: error
           retention-days: 14

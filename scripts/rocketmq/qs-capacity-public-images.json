@@ -1,0 +1,26 @@
+{
+  "mongo": {
+    "config": "sha256:9fae371f0280c30c40523dbda5edda96be4c8722cd1272d2ac79f699b2d955d3",
+    "manifest": "sha256:486795b20c58fd338291e1552118a59a810a4c30dd7f56c690198085797b6c70",
+    "platform": "linux/amd64",
+    "registry_ref": "docker.io/library/mongo@sha256:486795b20c58fd338291e1552118a59a810a4c30dd7f56c690198085797b6c70"
+  },
+  "mysql": {
+    "config": "sha256:d2a0d367629f5b5dcd6cdabc53fe9183a0a3c313f9bd354e368290ba6fbf6d3f",
+    "manifest": "sha256:5cf1e1293ea42e077e6a22114e6773b9aae3bb8f9933a2acd5a9721518ff8f5b",
+    "platform": "linux/amd64",
+    "registry_ref": "docker.io/library/mysql@sha256:5cf1e1293ea42e077e6a22114e6773b9aae3bb8f9933a2acd5a9721518ff8f5b"
+  },
+  "prometheus": {
+    "config": "sha256:a3bc50fcb50fb1409287c32773d8fe799f6cad5511c4ba3e2e851784e7a05026",
+    "manifest": "sha256:8672a850efe2f9874702406c8318704edb363587f8c2ca88586b4c8fdb5cea24",
+    "platform": "linux/amd64",
+    "registry_ref": "docker.io/prom/prometheus@sha256:8672a850efe2f9874702406c8318704edb363587f8c2ca88586b4c8fdb5cea24"
+  },
+  "redis": {
+    "config": "sha256:e7b0b929eb5b1e7b18f4662e190ceeac481b72e35dfede063b09a4ce8beac79f",
+    "manifest": "sha256:ec1c2d3603c3d7d65b153bedda0248b641aa3bd7684503406b27b9e870ac0796",
+    "platform": "linux/amd64",
+    "registry_ref": "docker.io/library/redis@sha256:ec1c2d3603c3d7d65b153bedda0248b641aa3bd7684503406b27b9e870ac0796"
+  }
+}
