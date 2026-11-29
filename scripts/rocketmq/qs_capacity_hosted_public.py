@@ -48,7 +48,9 @@ def probe_prometheus(cid):
     deadline = monotonic() + 30
     while monotonic() < deadline:
         state = json.loads(docker('inspect', '--format', '{{json .State}}', cid).stdout)
-        require(state['Running'] and state['Pid'] > 0, 'public Prometheus exited during startup')
+        if not state['Running'] or state['Pid'] <= 0:
+            log = docker('logs', '--tail', '12', cid, check=False)
+            raise RuntimeError(f'public Prometheus exited during startup: {log.stdout}{log.stderr}')
         command = ['sudo', '-n', '/usr/bin/nsenter', '--target', str(state['Pid']), '--net', '--',
                    '/usr/bin/curl', '--noproxy', '*', '--fail', '--silent', '--max-time', '2',
                    'http://127.0.0.1:9090/-/ready']
@@ -67,7 +69,7 @@ START = {
                '--tmpfs', '/data/configdb:rw,size=64m'),
               ('mongod', '--bind_ip', '127.0.0.1', '--replSet', 'm1dev', '--wiredTigerCacheSizeGB', '0.25')),
     'redis': (('--tmpfs', '/data:rw,size=128m'), ('redis-server', '--save', '', '--appendonly', 'no')),
-    'prometheus': (('--tmpfs', '/prometheus:rw,size=128m',), ()),
+    'prometheus': (('--tmpfs', '/prometheus:size=96m,mode=1777',), ()),
 }
 
 
