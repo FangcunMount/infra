@@ -44,6 +44,21 @@ def wait(command, name):
     raise RuntimeError(f'public {name} fixture did not become ready')
 
 
+def probe_prometheus(cid):
+    deadline = monotonic() + 30
+    while monotonic() < deadline:
+        state = json.loads(docker('inspect', '--format', '{{json .State}}', cid).stdout)
+        require(state['Running'] and state['Pid'] > 0, 'public Prometheus exited during startup')
+        command = ['sudo', '-n', '/usr/bin/nsenter', '--target', str(state['Pid']), '--net', '--',
+                   '/usr/bin/curl', '--noproxy', '*', '--fail', '--silent', '--max-time', '2',
+                   'http://127.0.0.1:9090/-/ready']
+        check = subprocess.run(command, capture_output=True, timeout=4)
+        if check.returncode == 0:
+            return
+        sleep(0.5)
+    raise RuntimeError('public Prometheus readiness failed from its own network namespace')
+
+
 START = {
     'mysql': (('--memory', '960m', '--cpus', '1', '--tmpfs', '/var/lib/mysql:rw,size=768m',
                '-e', 'MYSQL_ALLOW_EMPTY_PASSWORD=yes'),
@@ -73,7 +88,7 @@ def probe(name, cid):
     elif name == 'redis':
         wait((*exec_args, 'sh', '-ec', '[ "$(redis-cli ping)" = PONG ]'), name)
     else:
-        wait((*exec_args, 'wget', '-qO-', 'http://127.0.0.1:9090/-/ready'), name)
+        probe_prometheus(cid)
 
 
 def main():
