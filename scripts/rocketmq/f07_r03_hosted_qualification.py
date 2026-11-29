@@ -1,10 +1,13 @@
-"""Check a disposable Linux Docker daemon, synthetic network and numeric socket access."""
+"""Qualify synthetic OCI identity, socket access and a bridge on nested Docker overlayfs."""
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
-import sys
+from tarfile import open as tar_open
+from tempfile import TemporaryDirectory
 import time
 
 
@@ -35,6 +38,35 @@ def docker(*args, timeout=12):
 def get_one(text):
     row, = json.loads(text)
     return row
+
+
+def archive_identity(archive):
+    with tar_open(archive, mode='r:') as saved:
+        def read_json(member):
+            meta = saved.getmember(member)
+            require(meta.isfile() and meta.size < 1024 * 1024, 'invalid synthetic OCI metadata')
+            with saved.extractfile(meta) as stream:
+                return stream.read()
+
+        def blob(digest):
+            require(re.fullmatch('sha256:[a-f0-9]{64}', digest), 'invalid OCI digest')
+            data = read_json('blobs/' + digest.replace(':', '/', 1))
+            require('sha256:' + sha256(data).hexdigest() == digest, 'OCI metadata bytes differ from digest')
+            return json.loads(data)
+
+        entries = json.loads(read_json('index.json'))['manifests']
+        require(len(entries) == 1, 'synthetic archive has more than one top-level image')
+        selected = entries[0]['digest']
+        manifest = blob(selected)
+        if 'manifests' in manifest:
+            require(len(manifest['manifests']) == 1, 'synthetic archive contains multiple platforms')
+            selected = manifest['manifests'][0]['digest']
+            manifest = blob(selected)
+        config = manifest['config']['digest']
+        metadata = blob(config)
+        require((metadata['os'], metadata['architecture']) == ('linux', 'amd64')
+                and selected != config, 'synthetic archive image identity is unexpected')
+        return selected, config, metadata['rootfs']['diff_ids']
 
 
 IDENTITY_CHECK = r'''
@@ -122,7 +154,7 @@ def main():
             and os.environ.get('RUNNER_OS') == 'Linux' and os.environ.get('RUNNER_ARCH') == 'X64'
             and not os.environ.get('DOCKER_HOST') and not os.environ.get('DOCKER_CONTEXT'),
             'an unmodified GitHub-hosted Linux Docker context is required')
-    require(os.environ.get('GITHUB_REF') == 'refs/heads/codex/f07-r03-hosted-isolated-bridge-20261130',
+    require(os.environ.get('GITHUB_REF') == 'refs/heads/codex/f07-r03-hosted-overlayfs-20261130',
             'diagnostic branch required')
     run_id, attempt = os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT']
     require(all(re.fullmatch('[0-9]+', item) for item in (run_id, attempt)), 'invalid job identity')
@@ -146,7 +178,7 @@ def main():
         volume_created = True
         docker('run', '-d', '--name', daemon, '--label', f'{label}={daemon}', '--network', 'none',
                '--privileged', '--mount', f'type=volume,source={volume},target=/r03',
-               '--entrypoint', 'dockerd', DIND, '-H', f'unix://{SOCKET}', '--storage-driver=vfs')
+               '--entrypoint', 'dockerd', DIND, '-H', f'unix://{SOCKET}', '--feature', 'containerd-snapshotter=true')
         outer = get_one(docker('inspect', daemon))
         require(outer['HostConfig']['NetworkMode'] == 'none'
                 and not outer['HostConfig']['PortBindings']
@@ -161,6 +193,11 @@ def main():
             raise RuntimeError('owned nested docker did not start')
         require(versions['Version'] == '29.4.1' and versions['ApiVersion'] == '1.54'
                 and (versions['Os'], versions['Arch']) == ('linux', 'amd64'), 'wrong fixture Docker API')
+        engine = json.loads(inner('info', '--format', '{{json .}}'))
+        require(engine['Driver'] == 'overlayfs'
+                and dict(engine['DriverStatus']).get('driver-type') == 'io.containerd.snapshotter.v1',
+                'nested engine did not use containerd overlayfs')
+        require(not inner('image', 'ls', '-aq') and not inner('ps', '-aq'), 'inner store is not empty')
         docker('exec', daemon, 'chgrp', '999', SOCKET)
         docker('exec', daemon, 'chmod', '0660', SOCKET)
         identities = {}
@@ -170,18 +207,36 @@ def main():
                          PYTHON, 'python3', '-B', '-c', IDENTITY_CHECK, action)
             identities[action] = json.loads(raw)
 
-        with subprocess.Popen(['docker', 'save', tag], stdout=subprocess.PIPE) as saved:
-            try:
+        with TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as scratch:
+            archive = Path(scratch) / 'synthetic-image.tar'
+            docker('image', 'save', '--platform', 'linux/amd64', '-o', str(archive), tag, timeout=75)
+            manifest, config, diff_ids = archive_identity(archive)
+            with archive.open('rb') as stream:
                 subprocess.run(['docker', 'exec', '-i', '-e', f'DOCKER_HOST=unix://{SOCKET}',
-                                daemon, 'docker', 'load'], stdin=saved.stdout, stdout=subprocess.DEVNULL,
-                               check=True, timeout=90)
-            finally:
-                saved.stdout.close()
-            require(saved.wait(timeout=10) == 0, 'fixture image export failed')
+                                daemon, 'docker', 'image', 'load', '--platform', 'linux/amd64'],
+                               stdin=stream, capture_output=True, check=True, timeout=90)
         inner_image = get_one(inner('image', 'inspect', tag))
-        require(inner_image['RootFS']['Layers'] == outer_image['RootFS']['Layers']
+        manifest_image = get_one(inner('image', 'inspect', manifest))
+        require(inner_image['RootFS']['Layers'] == outer_image['RootFS']['Layers'] == diff_ids
                 and (inner_image['Os'], inner_image['Architecture']) == ('linux', 'amd64'),
                 'nested probe image differs')
+        require(inner_image['Id'] == manifest_image['Id'] == manifest
+                and inner_image['Descriptor']['digest'] == manifest, 'OCI manifest did not bind the loaded image')
+        config_check = command('docker', 'exec', '-e', f'DOCKER_HOST=unix://{SOCKET}',
+                               daemon, 'docker', 'image', 'inspect', config, check=False)
+        if config_check.returncode:
+            require(re.search(r'no such image|no such object|not found', config_check.stderr, re.IGNORECASE),
+                    'config digest lookup failed for an unexpected reason')
+        else:
+            require(get_one(config_check.stdout)['Id'] == manifest, 'config digest resolved to another image')
+        pinned = inner('create', '--pull', 'never', '--platform', 'linux/amd64', '--user', '3000:3000',
+                       '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt',
+                       'no-new-privileges', manifest, 'python3', '--version')
+        pinned_info = get_one(inner('container', 'inspect', pinned))
+        require(pinned_info['Image'] == pinned_info['ImageManifestDescriptor']['digest'] == manifest
+                and pinned_info['State']['Status'] == 'created' and not pinned_info['State']['Running'],
+                'created-only container is not pinned to the inspected OCI manifest')
+        inner('container', 'rm', pinned)
         bridge = inner('network', 'create', '--driver', 'bridge', '--internal', '--ipv4=true', '--ipv6=false',
                        '--subnet', SELECTED, '-o', f'{MODE}=isolated', 'r03-selected')
         inner('network', 'create', '--driver', 'bridge', '--internal', '--subnet', BACKEND, 'r03-backend')
@@ -202,11 +257,17 @@ def main():
         relay = get_one(inner('inspect', 'r03-fixed-relay'))
         require(set(relay['NetworkSettings']['Networks']) == {'r03-selected', 'r03-backend'}
                 and not relay['HostConfig']['PortBindings'], 'relay identity or port exposure differs')
-        result = {'schema': 'f07-r03-hosted-qualification/v1', 'at': datetime.now(timezone.utc).isoformat(),
+        result = {'schema': 'f07-r03-hosted-overlayfs/v1', 'at': datetime.now(timezone.utc).isoformat(),
                   'source': os.environ['GITHUB_SHA'], 'docker': versions['Version'], 'api': versions['ApiVersion'],
-                  'storage_driver': 'vfs', 'outer_network_disabled': True, 'socket_identity': identities,
+                  'storage_driver': engine['Driver'], 'snapshotter': dict(engine['DriverStatus'])['driver-type'],
+                  'outer_network_disabled': True, 'socket_identity': identities,
                   'internal_ipv4_isolated_bridge': True, 'bridge_ipv4_address_absent': True,
                   'probe_layers_verified': True, 'probe': client, 'production_access': False,
+                  'synthetic_oci_identity': {'manifest': manifest, 'config': config,
+                                             'image_id': inner_image['Id'], 'ordered_diff_id_count': len(diff_ids),
+                                             'created_image': pinned_info['Image'],
+                                             'created_manifest': pinned_info['ImageManifestDescriptor']['digest'],
+                                             'config_lookup_resolved': config_check.returncode == 0},
                   'dind_manifest': DIND, 'python_manifest': PYTHON, 'serverd_qualification_completed': False}
     finally:
         # The exact outer objects belong to this disposable workflow only.

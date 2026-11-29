@@ -1,11 +1,11 @@
-name: F07 hosted Docker qualification
+name: F07 hosted containerd overlayfs qualification
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   qualification:
-    if: github.ref == 'refs/heads/codex/f07-r03-hosted-isolated-bridge-20261130'
+    if: github.ref == 'refs/heads/codex/f07-r03-hosted-overlayfs-20261130'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -21,7 +21,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: f07-r03-hosted-${{ github.sha }}
+          name: f07-r03-overlayfs-${{ github.sha }}
           path: |
             qualification.json
             qualification.stderr
