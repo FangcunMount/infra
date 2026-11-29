@@ -74,6 +74,11 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: POP metadata fail-closed contracts
         run: python3 -m unittest discover -s scripts/ops -p test_readable_pop_controls.py
+      - name: Stock Broker timeout evidence contracts
+        if: matrix.profile == 'public'
+        env:
+          PYTHONPATH: scripts/ops:scripts/rocketmq
+        run: python3 -m unittest discover -s scripts/rocketmq -p test_f07_stock_timeout_evidence.py
       - name: Naming contracts
         run: python3 -m unittest discover -s scripts/rocketmq -p 'test_routes*.py'
       - name: Build verified isolated Broker
@@ -83,6 +88,7 @@ jobs:
       - name: Real public Go/Python SDK with readable resources
         env:
           READABLE_PROFILE: ${{ matrix.profile }}
+          F07_STOCK_TIMEOUT_EVIDENCE: ${{ matrix.profile == 'public' }}
         run: |
           set -euo pipefail
           options=()

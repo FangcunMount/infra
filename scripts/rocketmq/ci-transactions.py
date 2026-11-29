@@ -525,6 +525,7 @@ def main():
     probes, cases, received, proof = [], {}, set(), {}
     failure = None
     sdk_manifest = None
+    pop_observe = None
 
     def admin(operation, *params, success=False):
         result = run(["docker", "exec", broker, "java", "-Xms32m", "-Xmx128m",
@@ -964,7 +965,6 @@ def main():
             if args.sdk_api_python:
                 from sdk_acceptance import run_python_sdk
                 run_python_sdk(start, passed, sql, pause_mysql, wrong_ca)
-            pop_observe = None
             if args.sdk_pop_drain_controls:
                 import importlib.util
                 specification = importlib.util.spec_from_file_location('owned_pop_controls', repo / 'scripts/ops/readable_pop_controls.py')
@@ -1167,6 +1167,13 @@ def main():
         failure = type(exc).__name__ + ": " + str(exc)
         raise
     finally:
+        if failure and pop_observe is not None and os.environ.get('F07_STOCK_TIMEOUT_EVIDENCE') == 'true':
+            try:
+                from f07_stock_timeout_evidence import capture
+                proof['f07_stock_timeout_storage'] = capture(run, pop_observe, broker, project, image, os.environ)
+            except Exception as capture_error:
+                # Never replace the original acceptance failure or publish driver output.
+                proof['f07_stock_timeout_storage'] = {'state': 'unavailable', 'error_type': type(capture_error).__name__}
         failure_diagnostics = None
         if failure:
             # Only hashes and fixed labels leave the private fixture. Never
