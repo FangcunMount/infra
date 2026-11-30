@@ -37,11 +37,7 @@ def verify_registry_identity(inspected, reference, source):
     return reference.rsplit('@', 1)[1]
 
 
-def load_registry(fixture, reference, source, output, expected):
-    inspected = json.loads(fixture.run(['docker', 'image', 'inspect', reference]).stdout)[0]
-    digest = verify_registry_identity(inspected, reference, source)
-    fixture.image = 'ai44-qualified:'+source[:12]+'-'+secrets.token_hex(4)
-    fixture.run(['docker', 'tag', reference, fixture.image])
+def verify_installed_sdk(fixture, source, expected):
     code = ('import json,os,importlib.metadata as m; d=m.distribution("fangcun-reliable-messaging"); '
             'print(json.dumps(dict(uid=os.getuid(),sdk=d.version,client=m.version("rocketmq-python-client"),'
             'source=os.environ["QS_AI_RELEASE_SHA"],direct_url=json.loads(d.read_text("direct_url.json")))))')
@@ -69,6 +65,34 @@ def load_registry(fixture, reference, source, output, expected):
             and payload['matched'] is True,
             'actual_locked_image_sdk_required')
     fixture.ownership(os.getuid())  # Later owned dependency provisioning writes new private fixtures.
+    return runtime, payload
+
+
+def load_local(fixture, reference, source, expected):
+    inspected = json.loads(fixture.run(['docker', 'image', 'inspect', reference]).stdout)[0]
+    config = inspected['Config']
+    require(reference == 'ai251-isolated:'+source
+            and re.fullmatch(r'sha256:[0-9a-f]{64}', inspected['Id'])
+            and not inspected.get('RepoDigests')
+            and inspected['Os'] == 'linux' and inspected['Architecture'] == 'amd64'
+            and config.get('Labels', {}).get('org.opencontainers.image.revision') == source
+            and 'QS_AI_RELEASE_SHA='+source in config.get('Env', [])
+            and config.get('User') == 'app' and config.get('Cmd') == CMD
+            and config.get('Entrypoint') in (None, []), 'exact_local_ai251_image_required')
+    fixture.image = 'ai251-owned:'+secrets.token_hex(8)
+    fixture.run(['docker', 'tag', inspected['Id'], fixture.image])
+    runtime, payload = verify_installed_sdk(fixture, source, expected)
+    fixture.report['candidate'] = dict(source_sha=source, engine_image_id=inspected['Id'],
+        registry_published=False, sdk=runtime['sdk'], client=runtime['client'], uid=runtime['uid'],
+        wheel_sha256=expected['wheel_sha256'], installed_sdk_files_verified=payload['files'])
+
+
+def load_registry(fixture, reference, source, output, expected):
+    inspected = json.loads(fixture.run(['docker', 'image', 'inspect', reference]).stdout)[0]
+    digest = verify_registry_identity(inspected, reference, source)
+    fixture.image = 'ai44-qualified:'+source[:12]+'-'+secrets.token_hex(4)
+    fixture.run(['docker', 'tag', reference, fixture.image])
+    runtime, payload = verify_installed_sdk(fixture, source, expected)
     archive = output/'ai44-forward-image.tar.gz'
     raw_tar = output/'owned-image.tar'
     fixture.run(['docker', 'save', '--output', str(raw_tar), fixture.image], timeout=300)
@@ -103,6 +127,7 @@ def main():
     parser.add_argument('--source',type=Path,required=True)
     parser.add_argument('--source-sha',required=True)
     parser.add_argument('--image',required=True)
+    parser.add_argument('--local-image',action='store_true')
     parser.add_argument('--output',type=Path,required=True)
     args=parser.parse_args();source=args.source.resolve();output=args.output.resolve()
     require(re.fullmatch('[0-9a-f]{40}',args.source_sha) is not None,'exact_source_required')
@@ -119,8 +144,14 @@ def main():
                 and not run(['git','status','--porcelain','--untracked-files=no'],cwd=source).stdout,'fixed_clean_ai_source_required')
         report['infra_sha']=run(['git','rev-parse','HEAD'],cwd=repo).stdout.strip()
         expected = verify_ai44_python_lock((source/'uv.lock').read_text())
-        load_registry(fixture,args.image,args.source_sha,output,expected)
-        case('exact_registry_digest_source_config_and_installed_sdk')
+        if args.local_image:
+            report['schema']='ai251-hosted-local-image44/v1'
+            require(expected['python']=='0.5.2','official_sdk052_required')
+            load_local(fixture,args.image,args.source_sha,expected)
+            case('exact_local_image_config_source_and_installed_sdk')
+        else:
+            load_registry(fixture,args.image,args.source_sha,output,expected)
+            case('exact_registry_digest_source_config_and_installed_sdk')
         fixture.dependencies();database='ai44_image_'+secrets.token_hex(8)
         sql('CREATE DATABASE `'+database+'`;')
         env=dict(QS_AI_ENVIRONMENT='production',QS_AI_DATABASE_TLS_MODE='DISABLED',

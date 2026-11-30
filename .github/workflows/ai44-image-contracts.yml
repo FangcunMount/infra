@@ -1,21 +1,54 @@
-name: AI44 immutable image qualification contracts
+name: AI251 isolated exact image and schema44 diagnostic
 on:
-  pull_request:
-    paths:
-      - scripts/rocketmq/ai44_image_start.py
-      - scripts/rocketmq/test_ai44_image_start.py
-      - .github/workflows/ai44-image-contracts.yml
-  push:
-    branches: [main]
-    paths:
-      - scripts/rocketmq/ai44_image_start.py
-      - scripts/rocketmq/test_ai44_image_start.py
-      - .github/workflows/ai44-image-contracts.yml
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  contracts:
-    runs-on: ubuntu-latest
+  exact-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    env:
+      AI_SHA: dd836e54edaf88747a8d534151306eed1daae7cc
     steps:
       - uses: actions/checkout@v6
-      - run: python3 -B -m unittest discover -s scripts/rocketmq -p test_ai44_image_start.py
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: FangcunMount/qs-ai
+          ref: dd836e54edaf88747a8d534151306eed1daae7cc
+          path: .ai-source
+          persist-credentials: false
+      - name: Validate qualification contracts
+        run: python3 -B -m unittest discover -s scripts/rocketmq -p test_ai44_image_start.py
+      - name: Build owned Broker from verified public inputs
+        run: |
+          bash scripts/rocketmq/fetch-release.sh
+          docker build -t rocketmq-m3-image-start:5.5.1 components/rocketmq
+      - name: Build the exact AI Dockerfile into the owned daemon
+        run: |
+          test "$(git -C .ai-source rev-parse HEAD)" = "$AI_SHA"
+          docker buildx build --load --platform linux/amd64 --provenance=false --sbom=false \
+            --build-arg "RELEASE_SHA=$AI_SHA" --label "org.opencontainers.image.revision=$AI_SHA" \
+            --tag "ai251-isolated:$AI_SHA" --metadata-file "$RUNNER_TEMP/ai251-build.json" .ai-source
+      - name: Verify the installed SDK, owned schema44 and two paused starts
+        run: |
+          python3 -B scripts/rocketmq/ai44_image_start.py --local-image \
+            --source .ai-source --source-sha "$AI_SHA" --image "ai251-isolated:$AI_SHA" \
+            --output "$RUNNER_TEMP/ai251-owned-proof"
+      - name: Remove the owned AI build tag
+        if: always()
+        run: |
+          if docker image inspect "ai251-isolated:$AI_SHA" >/dev/null 2>&1; then
+            docker image rm "ai251-isolated:$AI_SHA"
+          fi
+          ! docker image inspect "ai251-isolated:$AI_SHA" >/dev/null 2>&1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ai251-owned-exact-image44-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/ai251-build.json
+            ${{ runner.temp }}/ai251-owned-proof/ai44-image-qualification.json
+          if-no-files-found: error
+          retention-days: 14

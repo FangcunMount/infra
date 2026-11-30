@@ -26,6 +26,11 @@ PROFILES = {
 # recovery fix. Keep these Python-only pins separate from the paired Go matrix.
 AI44_PYTHON_PROFILES = {
     '0.5.0': PROFILES['readable-stable'],
+    '0.5.2': {
+        'python': '0.5.2',
+        'wheel_url': 'https://github.com/FangcunMount/reliable-messaging/releases/download/python/v0.5.2/fangcun_reliable_messaging-0.5.2-py3-none-any.whl',
+        'wheel_sha256': '4ee18d3219b5265dff41b6632f44ae167298fd141c09b99d74592655a5eb5dfe',
+    },
     '0.5.1': {
         'python': '0.5.1',
         'wheel_url': 'https://github.com/FangcunMount/reliable-messaging/releases/download/python/v0.5.1/fangcun_reliable_messaging-0.5.1-py3-none-any.whl',
