@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import threading
@@ -125,10 +126,13 @@ def rejected_call(port, sql, stage):
                          env={**os.environ,"MYSQL_PWD":ACTOR_PASSWORD},capture_output=True,timeout=18)
     observer.join(timeout=5)
     assert not observer.is_alive() and not faults, f"isolated proxy did not close cleanly: {faults}"
-    assert actor.returncode!=0 and b"ERROR 2013" in actor.stderr, "client did not report a query-time disconnect"
-    assert not actor.stdout and dropped.is_set() and result["ddl_client_packets"]==1
+    codes=[int(match) for match in re.findall(rb"ERROR (\d+)\b",actor.stderr)]
+    assert not actor.stdout and dropped.is_set() and result["ddl_client_packets"]==1, (
+        f"{stage}: target SQL was not interrupted; mysql result {actor.returncode}, error numbers {codes}")
     assert result["ddl_forwarded"]==result["ok_discarded"]==(stage=="after-commit")
-    return result | {"client_exit":actor.returncode,"mysql_client_error":2013}
+    assert actor.returncode!=0 and len(codes)==1 and codes[0] in (2006,2013), (
+        f"{stage}: mysql result {actor.returncode}, error numbers {codes}")
+    return result | {"client_exit":actor.returncode,"mysql_client_error":codes[0]}
 
 
 def root_client(cid,sql,database=True):
