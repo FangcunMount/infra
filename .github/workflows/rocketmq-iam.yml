@@ -1,72 +1,44 @@
-name: F05 IAM single-history native fanout fixture
+name: F05 IAM single-object rename response loss
 on:
   workflow_dispatch:
 permissions:
   contents: read
-env:
-  GOTOOLCHAIN: local
 jobs:
-  host:
+  ddl-fault:
     if: github.ref == 'refs/heads/codex/f05-iam-single-history-20261130'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        layout: [legacy-history, standard-history]
+        mysql: ['8.0.36', '8.4.13']
     steps:
       - uses: actions/checkout@v6
         with:
-          persist-credentials: false
-      - uses: actions/checkout@v6
-        with:
-          repository: FangcunMount/reliable-messaging
-          ref: 48dfcdafbf29b44e99a5ac8b1ae01e5173138560
-          path: .sdk-acceptance
+          path: infra
           persist-credentials: false
       - uses: actions/checkout@v6
         with:
           repository: FangcunMount/iam
           ref: d96b3f6a286382394fe81d975c7429c4ce051931
-          path: .iam-acceptance
+          path: iam
           persist-credentials: false
-      - uses: actions/checkout@v6
-        with:
-          repository: FangcunMount/qs-server
-          ref: 6f6f41a12cdc67e885dd75be5306856ac8146550
-          path: .qs-acceptance
-          persist-credentials: false
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.25.12'
-          cache-dependency-path: .iam-acceptance/go.sum
-      - uses: astral-sh/setup-uv@v6
-        with:
-          version: '0.12.13'
-          python-version: '3.13'
-      - name: Build verified isolated Broker and pull disposable MySQL
-        run: |
-          set -euo pipefail
-          docker pull mysql:8.0.36
-          bash scripts/rocketmq/fetch-release.sh
-          docker build -t rocketmq-iam:5.5.1 components/rocketmq
-      - name: Native IAM stable SDK and two IAM subscribers plus QS
+      - name: Drop the targeted loopback SQL request or response
         env:
-          M5_IAM_SINGLE_HISTORY_FIXTURE: ${{ matrix.layout }}
-          ROCKETMQ_IAM_RUNTIME_REQUIRED: '1'
-          ROCKETMQ_IAM_PUBLISHED_CURRENT: '1'
+          MYSQL_VERSION: ${{ matrix.mysql }}
         run: |
           set -euo pipefail
-          test "$(git -C .iam-acceptance rev-parse HEAD)" = d96b3f6a286382394fe81d975c7429c4ce051931
-          test "$(git -C .qs-acceptance rev-parse HEAD)" = 6f6f41a12cdc67e885dd75be5306856ac8146550
-          test "$(git -C .sdk-acceptance rev-parse HEAD)" = 48dfcdafbf29b44e99a5ac8b1ae01e5173138560
-          python3 scripts/rocketmq/ci-transactions.py --sdk "$PWD/.sdk-acceptance" \
-            --iam-host "$PWD/.iam-acceptance" --iam-operation-results --image rocketmq-iam:5.5.1 \
-            --mysql-image mysql:8.0.36 --report rocketmq-iam-host.json --iam-fanout-qs "$PWD/.qs-acceptance"
+          umask 077
+          if ! command -v mysql >/dev/null; then
+            sudo -n apt-get update -qq
+            sudo -n apt-get install -y -qq mysql-client
+          fi
+          docker pull "mysql:$MYSQL_VERSION"
+          python3 -B infra/scripts/rocketmq/exercise_iam_rename_reply.py "$MYSQL_VERSION" "$PWD/iam" > "$RUNNER_TEMP/rename-receipt.json"
+          git -C iam diff --exit-code
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: f05-iam-${{ matrix.layout }}-${{ github.sha }}
-          path: rocketmq-iam-host.json
-          if-no-files-found: error
-          retention-days: 14
+          name: iam-rename-reply-${{ matrix.mysql }}
+          path: ${{ runner.temp }}/rename-receipt.json
+          retention-days: 7
