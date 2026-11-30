@@ -9,6 +9,7 @@ import re
 import subprocess
 
 HOLD_SECONDS = 15
+EMPTY_TCP = {'accepted': [], 'outgoing': [], 'unexpected_ipv4': 0, 'unexpected_ipv6': 0}
 
 
 def require(ok, message):
@@ -25,22 +26,33 @@ def endpoint(value):
     return str(IPv4Address(bytes.fromhex(ip)[::-1])), int(port, 16)
 
 
-def established_ipv4(table):
+def established_rows(table):
     lines = table.splitlines()
-    require(bool(lines) and lines[0].split()[:4] == ['sl', 'local_address', 'rem_address', 'st'],
-            'unrecognized Linux TCP table')
+    require(bool(lines), 'empty Linux TCP table')
+    header = lines[0].split()[:4]
+    require(len(header) == 4 and header[:2] == ['sl', 'local_address']
+            and header[2] in ('rem_address', 'remote_address')
+            and header[3] == 'st', 'unrecognized Linux TCP table')
     rows = []
     for line in lines[1:]:
         fields = line.split()
+        if not fields:
+            continue
+        require(len(fields) >= 4 and re.fullmatch('[0-9A-F]{2}', fields[3]),
+                'invalid Linux TCP row')
         if fields[3] == '01':
-            rows.append({'local': list(endpoint(fields[1])), 'remote': list(endpoint(fields[2]))})
+            rows.append((fields[1], fields[2]))
     return rows
 
 
-def relay_sockets(rows, ingress, egress, port):
+def relay_sockets(tcp4, tcp6, ingress, egress, port):
+    rows = [{'local': list(endpoint(local)), 'remote': list(endpoint(remote))}
+            for local, remote in established_rows(tcp4)]
     accepted = [row for row in rows if row['local'] == [ingress, port]]
     outgoing = [row for row in rows if row['local'][0] == egress]
-    return {'accepted': accepted, 'outgoing': outgoing}
+    return {'accepted': accepted, 'outgoing': outgoing,
+            'unexpected_ipv4': len(rows) - len(accepted) - len(outgoing),
+            'unexpected_ipv6': len(established_rows(tcp6))}
 
 
 def binding(plan):
@@ -95,12 +107,14 @@ def read_inspect(relay):
 def collect(plan, plan_sha):
     relay = binding(plan)
     identity = read_inspect(relay)
-    path = Path(f"/proc/{identity['pid']}/net/tcp")
-    rows = established_ipv4(path.read_text())
-    matched = relay_sockets(rows, relay['ingress']['address'], relay['egress']['address'], plan['port'])
+    directory = Path(f"/proc/{identity['pid']}/net")
+    sources = {name: (directory / name).read_bytes() for name in ('tcp', 'tcp6')}
+    matched = relay_sockets(sources['tcp'].decode('ascii'), sources['tcp6'].decode('ascii'),
+                            relay['ingress']['address'], relay['egress']['address'], plan['port'])
     require(read_inspect(relay) == identity, 'relay or network namespace changed during capture')
     return {'observed_at': datetime.now(timezone.utc).isoformat(), 'plan_sha256': plan_sha,
-            'relay_identity': identity, 'tcp': matched, 'read_only': True}
+            'relay_identity': identity, 'tcp': matched, 'read_only': True,
+            'socket_table_sha256': {name: sha256(raw).hexdigest() for name, raw in sources.items()}}
 
 
 def verify(plan, plan_sha, before, during, client):
@@ -115,7 +129,7 @@ def verify(plan, plan_sha, before, during, client):
     stamps = [datetime.fromisoformat(row['observed_at'].replace('Z', '+00:00')) for row in (before, client, during)]
     require(stamps[0] <= stamps[1] <= stamps[2], 'socket proof chronology invalid')
     require((stamps[2] - stamps[1]).total_seconds() <= HOLD_SECONDS, 'socket capture is outside the TLS hold time')
-    require(before['tcp'] == {'accepted': [], 'outgoing': []}, 'relay already has live connections')
+    require(before['tcp'] == EMPTY_TCP, 'relay already has live connections')
     port = plan['port']
     local, remote = client['local'], client['remote']
     require(client['application_bytes'] == 0 and client['tls_verified'] is True and client['alpn'] == 'h2'
@@ -125,6 +139,8 @@ def verify(plan, plan_sha, before, during, client):
             and remote == [relay['ingress']['address'], port], 'client transport differs from the reviewed TLS path')
     require(during['tcp']['accepted'] == [{'local': remote, 'remote': local}],
             'candidate was not the unique accepted connection')
+    require(during['tcp']['unexpected_ipv4'] == 0 and during['tcp']['unexpected_ipv6'] == 0,
+            'relay has an additional established TCP connection')
     outgoing = during['tcp']['outgoing']
     require(len(outgoing) == 1 and outgoing[0]['local'][0] == relay['egress']['address']
             and outgoing[0]['remote'] == [plan['broker_ipv4'], port], 'relay did not use the unique reviewed Broker backend')

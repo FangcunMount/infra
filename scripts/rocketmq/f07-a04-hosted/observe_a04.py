@@ -11,9 +11,8 @@ import signal
 import subprocess
 import time
 
-from relay_tcp_path import binding, collect, inspect_container, require, verify
+from relay_tcp_path import EMPTY_TCP, binding, collect, inspect_container, require, verify
 
-EMPTY_TCP = {'accepted': [], 'outgoing': []}
 HOST_ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C'}
 MAX_RECEIPT = 4096
 

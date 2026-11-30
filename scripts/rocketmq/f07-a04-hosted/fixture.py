@@ -11,7 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
-from relay_tcp_path import inspect_container, require
+from relay_tcp_path import EMPTY_TCP, inspect_container, require
 
 IMAGE = "docker.io/library/python@sha256:a61cbd76a882645de7f91423329fe43a67eed60d7da24f9e5331414bb3618b20"
 DOCKER = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
@@ -33,11 +33,32 @@ with socketserver.TCPServer((sys.argv[1], 8081), Server) as listener:
     listener.serve_forever()
 """
 RELAY = r"""
+from contextlib import ExitStack
 import select, socket, socketserver, sys
+
+
+def loopback_connection(resources, family, address):
+    listener = resources.enter_context(socket.socket(family))
+    listener.bind((address, 0))
+    listener.listen(1)
+    listener.settimeout(2)
+    client = resources.enter_context(socket.socket(family))
+    client.settimeout(2)
+    client.connect(listener.getsockname())
+    peer, _ = listener.accept()
+    resources.enter_context(peer)
+
+
 class Relay(socketserver.BaseRequestHandler):
     def handle(self):
-        with socket.create_connection((sys.argv[1], 8081), timeout=3,
-                                      source_address=("198.51.100.2", 0)) as upstream:
+        with ExitStack() as resources:
+            upstream = resources.enter_context(socket.create_connection(
+                (sys.argv[1], 8081), timeout=3, source_address=("198.51.100.2", 0)
+            ))
+            if sys.argv[2] == "extra-ipv4":
+                loopback_connection(resources, socket.AF_INET, "127.0.0.1")
+            elif sys.argv[2] == "extra-ipv6":
+                loopback_connection(resources, socket.AF_INET6, "::1")
             sources = {self.request: upstream, upstream: self.request}
             while sources:
                 readable, _, _ = select.select(tuple(sources), (), (), 8)
@@ -125,11 +146,14 @@ def main():
             require(namespace != Path("/proc/self/ns/net").stat().st_ino, "candidate shared the host namespace")
             route = Path(f"/proc/{pid}/net/route").read_text().splitlines()[1:]
             require(not any(row.split()[1] == "00000000" for row in route), "candidate had a default IPv4 route")
-            for label_case, address in (("reviewed", "198.51.100.3"), ("wrong", "198.51.100.4")):
+            for label_case, address in (
+                ("reviewed", "198.51.100.3"), ("wrong", "198.51.100.4"),
+                ("extra-ipv4", "198.51.100.3"), ("extra-ipv6", "198.51.100.3"),
+            ):
                 # Only synthetic certificates are mounted. The host Docker socket reaches the observer alone.
                 backend = create(f"{label_case}-backend", back, address, BACKEND, address,
                                  options=("--mount", f"type=bind,source={identity},target=/identity,readonly"))
-                relay_id = create(f"{label_case}-relay", front, "192.0.2.2", RELAY, address)
+                relay_id = create(f"{label_case}-relay", front, "192.0.2.2", RELAY, address, label_case)
                 docker("network", "connect", "--ip", "198.51.100.2", back, relay_id)
                 docker("start", backend, relay_id)
                 wait_log(backend, "ready")
@@ -158,15 +182,23 @@ def main():
                         and rows["client-close"] == {"exit_code": 0, "forced": False},
                         "exact observer did not verify and close the candidate TLS handshake")
                 require("cleanup-refused" not in rows
-                        and any(key.startswith("relay-after-") and row["tcp"] == {"accepted": [], "outgoing": []}
+                        and any(key.startswith("relay-after-") and row["tcp"] == EMPTY_TCP
                                 for key, row in rows.items()), "fixture relay sockets were not released")
                 if label_case == "reviewed":
                     require(proc.returncode == 0 and rows["a04-path-passed"]["verified"],
                             "reviewed Docker path refused")
                 else:
+                    reason = "unique reviewed Broker backend" if label_case == "wrong" else "additional established TCP connection"
                     require(proc.returncode == 1 and "a04-path-passed" not in rows
-                            and "unique reviewed Broker backend" in rows["a04-path-refused"]["reason"],
-                            "same-certificate wrong backend did not fail the socket-path check")
+                            and reason in rows["a04-path-refused"]["reason"],
+                            f"{label_case} did not fail the socket-path check")
+                during = rows["relay-during"]["tcp"]
+                expected_extra = {"unexpected_ipv4": 2 if label_case == "extra-ipv4" else 0,
+                                  "unexpected_ipv6": 2 if label_case == "extra-ipv6" else 0}
+                require(all(during[key] == count for key, count in expected_extra.items()),
+                        "real Linux socket counts do not match the fixture")
+                require(set(rows["relay-during"]["socket_table_sha256"]) == {"tcp", "tcp6"},
+                        "the observer did not retain both Linux table digests")
                 wait_log(backend, "empty-close")
                 cases[label_case] = rows
                 docker("rm", "-f", relay_id, backend)
@@ -180,7 +212,7 @@ def main():
     require(not docker("ps", "-aq", "--filter", f"label={label}")
             and not docker("network", "ls", "-q", "--filter", f"label={label}"),
             "owned fixture resources remained after cleanup")
-    print(json.dumps({"schema": "f07-r03-a04-hosted-path/v1", "source": os.environ["GITHUB_SHA"],
+    print(json.dumps({"schema": "f07-r03-a04-hosted-path/v2", "source": os.environ["GITHUB_SHA"],
                       "engine": server["Version"], "api": server["ApiVersion"],
                       "hosted_fixture": True, "serverd_qualification_completed": False,
                       "production_access": False, "owned_resources_removed": True,
