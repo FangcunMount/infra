@@ -13,6 +13,7 @@ import time
 ROOT_PASSWORD = "synthetic-f05-root-only"
 ACTOR_PASSWORD = "synthetic-f05-rename-only"
 OBJECTS = {"domain_event_outbox":"iam_domain_event_outbox_history","rm_outbox":"iam_rm_outbox_history"}
+CLIENT_QUERY_ATTRIBUTES = 1 << 27
 SOURCES = (
     "000006_add_domain_event_outbox.up.sql",
     "000038_standard_message_outbox.up.sql",
@@ -53,6 +54,18 @@ def load_packet(stream):
     if body is None:
         return None
     return head,body
+
+
+def exact_query(body, uses_attributes, sql):
+    if not body.startswith(b"\x03"):
+        return False
+    text = body[1:]
+    if uses_attributes:
+        # This fixture supplies zero attributes and exactly one parameter set.
+        if not text.startswith(b"\x00\x01"):
+            return False
+        text = text[2:]
+    return text.strip().removesuffix(b";") == sql.encode()
 
 
 def rejected_call(port, sql, stage):
@@ -96,9 +109,15 @@ def rejected_call(port, sql, stage):
                 reply_thread=threading.Thread(target=send_reply)
                 reply_thread.start()
                 try:
+                    login=load_packet(downstream)
+                    assert login is not None and login[0][3]==1 and len(login[1])>=32
+                    login_header,login_body=login
+                    uses_attributes=bool(int.from_bytes(login_body[:4],"little") & CLIENT_QUERY_ATTRIBUTES)
+                    upstream.sendall(login_header+login_body)
                     while (query:=load_packet(downstream)) is not None:
                         header,body=query
-                        if body[:1]==b"\x03" and body[1:].strip().removesuffix(b";")==sql.encode():
+                        if exact_query(body,uses_attributes,sql):
+                            result["query_attribute_prefix_observed"]=uses_attributes
                             result["ddl_client_packets"]+=1
                             assert result["ddl_client_packets"]==1
                             if stage=="before-dispatch":
