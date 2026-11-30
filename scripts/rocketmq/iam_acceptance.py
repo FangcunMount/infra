@@ -292,6 +292,13 @@ def run_iam_host(source, directory, broker, project, grpc_port, mysql_port, pass
                     'IAM_M3_FANOUT_QS_CONFIG': str(paths['qs-fanout'])})
     tags = 'integration,m3_iam_runtime' if runtime_required else 'integration'
     selected = '^(TestM3ActualBrokerHost|TestM3ActualOwnerDrain)$' if runtime_required else '^TestM3ActualBrokerHost$'
+    layout = os.environ.get('M5_IAM_SINGLE_HISTORY_FIXTURE')
+    if layout is not None:
+        if not published_current or not runtime_required or qs_source is None:
+            raise RuntimeError('the diagnostic layout requires the original published-current IAM/QS fanout fixture')
+        from iam_single_history_fixture import prepare, read_proof
+        overlay, original_sha = prepare(source, directory, layout, proof['source_sha'])
+        env['GOFLAGS'] += ' -overlay=' + str(overlay)
     result = run(['go', 'test', '-race', '-tags=' + tags, '-count=1', '-timeout=3m', '-v',
                   './internal/pkg/migration', '-run', selected],
                  cwd=source, env=env, timeout=240, required=False)
@@ -306,6 +313,8 @@ def run_iam_host(source, directory, broker, project, grpc_port, mysql_port, pass
         retain_private_host_output(private_log, raw)
     if result.returncode:
         raise RuntimeError('actual IAM host acceptance failed (private output withheld)')
+    if layout is not None:
+        proof['single_history_fixture'] = read_proof(result.stdout, layout, original_sha)
     proof['native_receipt'] = parse_host_receipt(result.stdout, require_business_result)
     if runtime_required:
         proof['runtime_receipt'] = parse_runtime_receipt(result.stdout, proof['source_sha'])
