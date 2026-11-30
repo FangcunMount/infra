@@ -91,6 +91,9 @@ def check_scrape_loss(targets, old, gaps):
             if not items:
                 return None
             frame, = items
+            time_field, = [field for field in frame["schema"]["fields"] if field["type"] == "time"]
+            step_ms = time_field["config"]["interval"]
+            assert isinstance(step_ms, (int, float)) and step_ms > 0
             columns = {field["type"]: frame["data"]["values"][i]
                        for i, field in enumerate(frame["schema"]["fields"])}
             pairs = list(zip(columns["time"], columns["number"], strict=True))
@@ -100,10 +103,15 @@ def check_scrape_loss(targets, old, gaps):
                 return None
             assert all(value is None for t, value in pairs if failure_start <= t <= failure_end), pairs
             assert recovered[-1] == restored[ref_id][0]
+            last_before = max(t for t, value in pairs if t < failure_start and value is not None)
+            first_after = min(t for t, value in pairs if t > failure_end and value is not None)
+            assert first_after - last_before > step_ms
             readback[ref_id] = {"samples_before": len(prior), "samples_after": len(recovered),
                                 "timestamps_in_gap": sum(failure_start <= t <= failure_end for t, _ in pairs),
                                 "explicit_nulls_in_gap": sum(value is None and failure_start <= t <= failure_end
-                                                             for t, value in pairs)}
+                                                             for t, value in pairs),
+                                "step_ms": step_ms, "failure_start": failure_start, "failure_end": failure_end,
+                                "series": pairs}
         return readback
 
     return {"up_during_http_503": 0, "interval_ms": failure_end - failure_start,
