@@ -1,36 +1,37 @@
-"""Synthetic measurements for the isolated Grafana coverage replay."""
+"""Serve the exact synthetic snapshots already exported by the QS Go collector."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
+SNAPSHOTS = Path('/test/snapshots')
+CASES = {
+    1: 'empty', 2: 'complete', 3: 'mixed_pending', 4: 'mixed_zero',
+    5: 'late_query_failure', 6: 'complete', 7: None, 8: 'mixed_zero',
+}
 phase = 1
-prefix = "qs_server_ai_mq_"
 
 
 class Metrics(BaseHTTPRequestHandler):
     def do_POST(self):
         global phase
-        if self.path in ("/2", "/3", "/4", "/5", "/6"):
-            phase = int(self.path[1:])
+        token = self.path.removeprefix('/')
+        if token in {str(key) for key in CASES}:
+            phase = int(token)
             self.send_response(204)
             self.end_headers()
         else:
             self.send_error(404)
 
     def do_GET(self):
-        if self.path != "/metrics":
+        if self.path != '/metrics':
             self.send_error(404)
             return
-        if phase == 5:
+        case = CASES[phase]
+        if case is None:
             self.send_error(503)
             return
-        samples = {"fixture_phase": phase, prefix + "observation_available": 0}
-        if phase != 4:
-            samples[prefix + "unverified_transaction_anchors"] = 51
-        if phase in (2, 3, 6):
-            samples[prefix + "verified_anchor_commands"] = 7
-            samples[prefix + "verified_anchor_awaiting_command_receipts"] = 2 if phase == 3 else 0
-        data = "".join(f"{k} {v}\n" for k, v in samples.items()).encode()
+        data = (SNAPSHOTS / (case + '.prom')).read_bytes() + f'fixture_phase {phase}\n'.encode()
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain; version=0.0.4")
+        self.send_header('Content-Type', 'text/plain; version=0.0.4')
         self.end_headers()
         self.wfile.write(data)
 
@@ -38,5 +39,5 @@ class Metrics(BaseHTTPRequestHandler):
         pass
 
 
-if __name__ == "__main__":
-    HTTPServer(("0.0.0.0", 8080), Metrics).serve_forever()
+if __name__ == '__main__':
+    HTTPServer(('0.0.0.0', 8080), Metrics).serve_forever()

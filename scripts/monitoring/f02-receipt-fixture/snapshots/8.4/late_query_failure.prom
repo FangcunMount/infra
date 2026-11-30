@@ -1,0 +1,3 @@
+# HELP qs_server_ai_mq_observation_available Whether the complete committed MQ state snapshot is available.
+# TYPE qs_server_ai_mq_observation_available gauge
+qs_server_ai_mq_observation_available 0

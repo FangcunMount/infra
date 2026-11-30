@@ -1,0 +1,12 @@
+# HELP qs_server_ai_mq_observation_available Whether the complete committed MQ state snapshot is available.
+# TYPE qs_server_ai_mq_observation_available gauge
+qs_server_ai_mq_observation_available 0
+# HELP qs_server_ai_mq_unverified_transaction_anchors Observed active commands with missing or conflicting transaction anchors.
+# TYPE qs_server_ai_mq_unverified_transaction_anchors gauge
+qs_server_ai_mq_unverified_transaction_anchors 2
+# HELP qs_server_ai_mq_verified_anchor_awaiting_command_receipts Commands awaiting a terminal AI receipt within the verified anchor subset.
+# TYPE qs_server_ai_mq_verified_anchor_awaiting_command_receipts gauge
+qs_server_ai_mq_verified_anchor_awaiting_command_receipts 0
+# HELP qs_server_ai_mq_verified_anchor_commands Non-retired commands with matching committed transaction evidence; excludes unverified anchors.
+# TYPE qs_server_ai_mq_verified_anchor_commands gauge
+qs_server_ai_mq_verified_anchor_commands 2

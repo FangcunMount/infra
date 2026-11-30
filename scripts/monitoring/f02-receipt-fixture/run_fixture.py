@@ -20,11 +20,18 @@ def docker(*args, timeout=35):
 
 def main():
     assert os.environ["RUNNER_ENVIRONMENT"] == "github-hosted" and os.environ["RUNNER_ARCH"] == "X64"
-    assert os.environ["GITHUB_REF"] == "refs/heads/codex/f02-grafana-hosted-coverage-20261130"
+    assert os.environ["GITHUB_REF"] == "refs/heads/codex/f02-native-grafana-20261130"
     dashboard = ROOT / "components/grafana/dashboards/event-transactions.json"
     baseline = (HERE / "base-dashboard.json").read_bytes()
     assert sha256(baseline).hexdigest() == "2647e3e2291e5d31cb190276403a0845268f1a746a6763921af24924e2a509e2"
     assert json.loads(baseline)["panels"] == json.loads(dashboard.read_bytes())["panels"][:9]
+    assert sha256(dashboard.read_bytes()).hexdigest() == "d3be47a16c478c5d6aeb9cf648c8378aef19530c5e769350f015f2b045f2cc42"
+    version = os.environ["F02_MYSQL"]
+    provenance = json.loads((HERE / "snapshots/provenance.json").read_bytes())
+    inputs = provenance["cases"][version]
+    snapshots = HERE / "snapshots" / version
+    for name, digest in inputs["case_sha256"].items():
+        assert sha256((snapshots / name).read_bytes()).hexdigest() == digest
     prefix = "f02-coverage-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
     label = "org.fangcunmount.f02.fixture=" + prefix
     for image in (GRAFANA, PROMETHEUS, PYTHON):
@@ -71,7 +78,7 @@ def main():
                 file.chmod(0o644)
             exporter, runner = HERE / "exporter.py", HERE / "read_dashboard.py"
             start("fixture", PYTHON, "python3", "-B", "/test/exporter.py",
-                  options=(*bind(exporter, "/test/exporter.py"), *bind(runner, "/test/read_dashboard.py")))
+                  options=(*bind(exporter, "/test/exporter.py"), *bind(runner, "/test/read_dashboard.py"), *bind(snapshots, "/test/snapshots")))
             prom = start("prometheus", PROMETHEUS, "--config.file=/etc/prometheus/prometheus.yml",
                          "--storage.tsdb.path=/prometheus", options=(
                              *bind(config, "/etc/prometheus/prometheus.yml"), "--tmpfs", "/prometheus:mode=1777"
@@ -99,7 +106,8 @@ def main():
     assert not docker("network", "ls", "-q", "--filter", "label=" + label)
     evidence.update(source=os.environ["GITHUB_SHA"], dashboard_sha256=sha256(dashboard.read_bytes()).hexdigest(),
                     grafana_digest=GRAFANA, prometheus_digest=PROMETHEUS, prometheus_binary_sha256=sha,
-                    owned_resources_removed=True, production_access=False)
+                    owned_resources_removed=True, production_access=False, mysql_fixture=version, native_snapshot_source=provenance["qs_source"],
+                    original_native_run=provenance["native_run"], original_native_artifact=inputs)
     print(json.dumps(evidence, indent=2))
 
 

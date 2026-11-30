@@ -1,18 +1,24 @@
-name: F02 Grafana coverage fixture
+name: F02 native snapshots to Grafana
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   coverage:
-    if: github.ref == 'refs/heads/codex/f02-grafana-hosted-coverage-20261130'
+    if: github.ref == 'refs/heads/codex/f02-native-grafana-20261130'
     runs-on: ubuntu-24.04
     timeout-minutes: 9
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql: ["8.0.36", "8.4"]
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Run an isolated Grafana and Prometheus fixture
+        env:
+          F02_MYSQL: ${{ matrix.mysql }}
         run: |
           set -euo pipefail
           umask 077
@@ -20,7 +26,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: f02-grafana-coverage-${{ github.sha }}
+          name: f02-native-grafana-${{ matrix.mysql }}-${{ github.sha }}
           path: |
             grafana-coverage.json
             grafana-coverage.stderr

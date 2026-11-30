@@ -1,5 +1,7 @@
 """Read the provisioned dashboard and query its expressions through Grafana."""
+from hashlib import sha256
 import json
+from pathlib import Path
 import time
 from urllib.error import URLError
 from urllib.parse import urlencode
@@ -64,100 +66,97 @@ def from_grafana(targets, start, stop, *, instant):
             for ref_id, frames in grafana_frames(targets, start, stop, instant=instant).items()}
 
 
-def check_scrape_loss(targets, old, gaps):
-    before = int(time.time() * 1000)
-    request("http://fixture:8080/5", b"")
-    ready(lambda: prom("up") == [0] and prom("fixture_phase") == [])
-    failure_start = int(time.time() * 1000)
-    time.sleep(4)
-    failure_end = int(time.time() * 1000)
-    failed = from_grafana(targets, failure_end - 2000, failure_end, instant=True)
-    assert failed == {"A": [], "B": []}, failed
-    assert from_grafana([old], failure_end - 2000, failure_end, instant=True)[old["refId"]] == []
-    assert from_grafana([gaps], failure_end - 2000, failure_end, instant=True)[gaps["refId"]] == []
-    assert prom("up") == [0]
-    request("http://fixture:8080/6", b"")
-    ready(lambda: prom("up") == [1] and prom("fixture_phase") == [6])
-    restored_at = int(time.time() * 1000)
-    restored = from_grafana(targets, restored_at - 2000, restored_at, instant=True)
-    assert restored == {"A": [7], "B": [0]}, restored
-    assert from_grafana([gaps], restored_at - 2000, restored_at, instant=True)[gaps["refId"]] == [51]
+STAGES = [
+    ('empty', [0], [0], [0], [0], [1], [1]),
+    ('complete', [3], [2], [2], [0], [1], [1]),
+    ('mixed_pending', [2], [1], [], [2], [0], [1]),
+    ('mixed_zero', [2], [0], [], [2], [0], [1]),
+    ('late_query_failure', [], [], [], [], [0], [1]),
+    ('complete', [3], [2], [2], [0], [1], [1]),
+    (None, [], [], [], [], [], [0]),
+    ('mixed_zero', [2], [0], [], [2], [0], [1]),
+]
 
-    def actual_range():
-        end = int(time.time() * 1000)
-        frames = grafana_frames(targets, before - 6000, end, instant=False)
-        readback = {}
-        for ref_id, items in frames.items():
-            if not items:
-                return None
-            frame, = items
-            time_field, = [field for field in frame["schema"]["fields"] if field["type"] == "time"]
-            step_ms = time_field["config"]["interval"]
-            assert isinstance(step_ms, (int, float)) and step_ms > 0
-            columns = {field["type"]: frame["data"]["values"][i]
-                       for i, field in enumerate(frame["schema"]["fields"])}
-            pairs = list(zip(columns["time"], columns["number"], strict=True))
-            prior = [value for t, value in pairs if t < failure_start and value is not None]
-            recovered = [value for t, value in pairs if t > failure_end and value is not None]
-            if not prior or not recovered:
-                return None
-            assert all(value is None for t, value in pairs if failure_start <= t <= failure_end), pairs
-            assert recovered[-1] == restored[ref_id][0]
-            last_before = max(t for t, value in pairs if t < failure_start and value is not None)
-            first_after = min(t for t, value in pairs if t > failure_end and value is not None)
-            assert first_after - last_before > step_ms
-            readback[ref_id] = {"samples_before": len(prior), "samples_after": len(recovered),
-                                "timestamps_in_gap": sum(failure_start <= t <= failure_end for t, _ in pairs),
-                                "explicit_nulls_in_gap": sum(value is None and failure_start <= t <= failure_end
-                                                             for t, value in pairs),
-                                "step_ms": step_ms, "failure_start": failure_start, "failure_end": failure_end,
-                                "series": pairs}
-        return readback
 
-    return {"up_during_http_503": 0, "interval_ms": failure_end - failure_start,
-            "instant_during": failed, "instant_after": restored, "range": ready(actual_range)}
+def epoch_ms():
+    return int(time.time() * 1000)
+
+
+def range_proof(targets, start, gap_start, gap_end, recovery):
+    def observed():
+        frames = grafana_frames(targets, start, epoch_ms(), instant=False)
+        checked = {}
+        for ref_id, frames_for_ref in frames.items():
+            if not frames_for_ref:
+                return None
+            frame, = frames_for_ref
+            fields = frame['schema']['fields']
+            time_field, = [field for field in fields if field['type'] == 'time']
+            step = time_field['config']['interval']
+            columns = {field['type']: frame['data']['values'][index] for index, field in enumerate(fields)}
+            pairs = list(zip(columns['time'], columns['number'], strict=True))
+            inside = [value for at, value in pairs if gap_start <= at <= gap_end]
+            before = [at for at, value in pairs if at < gap_start and value is not None]
+            after = [(at, value) for at, value in pairs if at > gap_end and value is not None]
+            if not before or not after:
+                return None
+            assert not [value for value in inside if value is not None]
+            assert after[-1][1] == recovery[ref_id][0]
+            assert step > 0 and after[0][0] - before[-1] > step
+            checked[ref_id] = dict(step_ms=step, last_before=before[-1], first_after=after[0][0], gap_samples=inside)
+        return checked
+    return ready(observed)
 
 
 def main():
-    dashboard = ready(lambda: get(GRAFANA + "/api/dashboards/uid/event-transactions"))["dashboard"]
-    assert [panel["id"] for panel in dashboard["panels"]] == list(range(1, 11)), dashboard["panels"]
-    panel = dashboard["panels"][-1]
-    defaults = panel["fieldConfig"]["defaults"]
-    assert defaults["noValue"] == "不可用" and defaults["custom"]["spanNulls"] is False
-    targets = panel["targets"]
-    assert {target["refId"]: target["expr"] for target in targets} == PANEL_QUERIES
-    old, = dashboard["panels"][2]["targets"]
-    gaps, = dashboard["panels"][8]["targets"]
-    checks = {}
-    for phase, pair in ((1, ([], [])), (2, ([7], [0])), (3, ([7], [2])), (4, ([], []))):
-        if phase != 1:
-            request(f"http://fixture:8080/{phase}", b"")
-        ready(lambda: prom("fixture_phase") == [phase])
-        assert prom("up") == [1], "scrape failed"
-        now = int(time.time() * 1000)
-        values = from_grafana(targets, now - 2000, now, instant=True)
-        assert [values["A"], values["B"]] == list(pair), (phase, values)
-        full = from_grafana([old], now - 2000, now, instant=True)
-        assert full[old["refId"]] == [], full
-        history = from_grafana([gaps], now - 2000, now, instant=True)
-        assert history[gaps["refId"]] == ([] if phase == 4 else [51]), history
-        if phase == 3:
-            # Grafana aligns range times to its evaluation step. Wait until
-            # a range evaluation can include the independently observed scrape.
-            def reached_range_step():
-                end = int(time.time() * 1000)
-                ranged = from_grafana(targets, end - 15000, end, instant=False)
-                return ranged["A"][-1:] == [7] and ranged["B"][-1:] == [2]
-            ready(reached_range_step)
-        checks[str(phase)] = {"verified_subset": values, "unverified": history[gaps["refId"]],
-                              "full_awaiting": full[old["refId"]], "up": 1}
-    request("http://fixture:8080/3", b"")
-    ready(lambda: prom("fixture_phase") == [3])
-    time.sleep(3)
-    outage = check_scrape_loss(targets, old, gaps)
-    print(json.dumps({"provisioned_panels": 10, "range_query_verified": True, "phases": checks,
-                      "scrape_loss": outage}))
+    raw_dashboard = ready(lambda: get(GRAFANA + '/api/dashboards/uid/event-transactions'))
+    dashboard = raw_dashboard['dashboard']
+    panels = {item['id']:item for item in dashboard['panels']}
+    assert list(panels) == list(range(1,11))
+    defaults = panels[10]['fieldConfig']['defaults']
+    assert defaults['noValue'] == '不可用' and defaults['custom']['spanNulls'] is False
+    targets = panels[10]['targets']
+    assert {target['refId']:target['expr'] for target in targets} == PANEL_QUERIES
+    old, = panels[3]['targets']
+    gaps, = panels[9]['targets']
+    raw_readback = []
+    ranges = {}
+    gap_hold = {}
+    for phase, (case, a, b, full, missing, available, up) in enumerate(STAGES, 1):
+        request(f'http://fixture:8080/{phase}', b'')
+        expected = {'A':a,'B':b,'full':full,'unverified':missing,'observation_available':available,'up':up}
+        marker = [] if case is None else [phase]
+        ready(lambda: prom('fixture_phase') == marker and prom('up') == up)
+
+        def read_instant():
+            stamp = epoch_ms()
+            item = from_grafana(targets, stamp - 2000, stamp, instant=True)
+            item.update(full=from_grafana([old], stamp - 2000, stamp, instant=True)[old['refId']],
+                        unverified=from_grafana([gaps], stamp - 2000, stamp, instant=True)[gaps['refId']],
+                        observation_available=prom('qs_server_ai_mq_observation_available'), up=prom('up'))
+            return item if item == expected else None
+
+        actual = ready(read_instant)
+        actual.update(phase=phase, case=case or 'http_503')
+        if case is not None:
+            native = (Path('/test/snapshots') / (case + '.prom')).read_bytes()
+            response = request('http://fixture:8080/metrics')
+            assert response == native + f'fixture_phase {phase}\n'.encode()
+            actual['input_sha256'] = sha256(native).hexdigest()
+        raw_readback.append(actual)
+        if phase in (4, 6):
+            gap_hold[phase + 1] = epoch_ms() - 1500
+        if phase in (5, 7):
+            start = epoch_ms()
+            time.sleep(3.5)
+            gap_hold[phase] = (gap_hold[phase], start, epoch_ms())
+        if phase in (6, 8):
+            start, lo, hi = gap_hold[phase - 1]
+            ranges['sql_200' if phase == 6 else 'http_503'] = range_proof(targets, start, lo, hi, actual)
+
+    print(json.dumps(dict(dashboard_uid=dashboard['uid'], panels=len(panels), replay=raw_readback, ranges=ranges),
+                     indent=2))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
