@@ -45,14 +45,15 @@ const pending=related.filter(r=>r.ts.compare(high)>0);
 const exactAnchor=low!==null && batch.some(r=>r.ts.compare(low)===0 &&
   EJSON.stringify(r.t,{relaxed:false})===EJSON.stringify(anchor.t,{relaxed:false}));
 const span=low===null || batch.length===0 ? null : {
-  oldest:pos(batch[batch.length-1]), newest:pos(batch[0]),
+  oldest:EJSON.serialize(pos(batch[batch.length-1]),{relaxed:false}),
+  newest:EJSON.serialize(pos(batch[0]),{relaxed:false}),
   anchorPresent:exactAnchor,
   descending:batch.every((r,i)=>i===0 || batch[i-1].ts.compare(r.ts)>0),
   otherCommittedRenames:committed.length-forward.length,
-  newerThanCommit:pending.length, pendingForward:pending.filter(isForward).map(asEntry),
+  newerThanCommit:pending.length, pendingForward:EJSON.serialize(pending.filter(isForward).map(asEntry),{relaxed:false}),
 };
 print(JSON.stringify({names,active:ops.length,scanned:batch.length,committed:EJSON.serialize(s.optimes.lastCommittedOpTime,{relaxed:false}),
-                      renames:EJSON.serialize(entries,{relaxed:false}),oplog_span:EJSON.serialize(span,{relaxed:false})}));
+                      renames:EJSON.serialize(entries,{relaxed:false}),oplog_span:span}));
 '''
 
 def ts(record):

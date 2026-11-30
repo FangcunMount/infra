@@ -220,7 +220,7 @@ def fixture(root, cid, name, op):
     observed = observe()
     assert all(receipt["oplog_span"]["anchorPresent"] and receipt["oplog_span"]["descending"]
                for receipt in (observed["before"], observed["after"])), observed
-    assert all(receipt["oplog_span"]["otherCommittedRenames"] == 0 for receipt in (observed["before"], observed["after"]))
+    assert all(receipt["oplog_span"]["otherCommittedRenames"] == 0 for receipt in (observed["before"], observed["after"])), observed
     assert observed["outcome"] == "history-ready-for-independent-review" and observed["response"] is None
     assert observed["consumed_sha256"] == consumed_sha
     old_entry, = observed["after"]["renames"]
