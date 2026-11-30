@@ -44,19 +44,70 @@ def prom(query):
     return [float(row["value"][1]) for row in result["data"]["result"]]
 
 
-def from_grafana(targets, start, stop, *, instant):
+def grafana_frames(targets, start, stop, *, instant):
     payload = {"from": str(start), "to": str(stop), "queries": [
         dict(target, instant=instant, range=not instant, intervalMs=1000, maxDataPoints=20)
         for target in targets
     ]}
     results = json.loads(request(GRAFANA + "/api/ds/query", json.dumps(payload).encode()))["results"]
-    measured = {}
+    frames = {}
     for key, result in results.items():
         assert not result.get("error") and result.get("status", 200) == 200, result
-        measured[key] = [value for frame in result.get("frames", ())
-                         for i, field in enumerate(frame["schema"]["fields"]) if field["type"] == "number"
-                         for value in frame["data"]["values"][i] if value is not None]
-    return {target["refId"]: measured.get(target["refId"], []) for target in targets}
+        frames[key] = result.get("frames", [])
+    return {target["refId"]: frames.get(target["refId"], []) for target in targets}
+
+
+def from_grafana(targets, start, stop, *, instant):
+    return {ref_id: [value for frame in frames
+                     for i, field in enumerate(frame["schema"]["fields"]) if field["type"] == "number"
+                     for value in frame["data"]["values"][i] if value is not None]
+            for ref_id, frames in grafana_frames(targets, start, stop, instant=instant).items()}
+
+
+def check_scrape_loss(targets, old, gaps):
+    before = int(time.time() * 1000)
+    request("http://fixture:8080/5", b"")
+    ready(lambda: prom("up") == [0] and prom("fixture_phase") == [])
+    failure_start = int(time.time() * 1000)
+    time.sleep(4)
+    failure_end = int(time.time() * 1000)
+    failed = from_grafana(targets, failure_end - 2000, failure_end, instant=True)
+    assert failed == {"A": [], "B": []}, failed
+    assert from_grafana([old], failure_end - 2000, failure_end, instant=True)[old["refId"]] == []
+    assert from_grafana([gaps], failure_end - 2000, failure_end, instant=True)[gaps["refId"]] == []
+    assert prom("up") == [0]
+    request("http://fixture:8080/6", b"")
+    ready(lambda: prom("up") == [1] and prom("fixture_phase") == [6])
+    restored_at = int(time.time() * 1000)
+    restored = from_grafana(targets, restored_at - 2000, restored_at, instant=True)
+    assert restored == {"A": [7], "B": [0]}, restored
+    assert from_grafana([gaps], restored_at - 2000, restored_at, instant=True)[gaps["refId"]] == [51]
+
+    def actual_range():
+        end = int(time.time() * 1000)
+        frames = grafana_frames(targets, before - 6000, end, instant=False)
+        readback = {}
+        for ref_id, items in frames.items():
+            if not items:
+                return None
+            frame, = items
+            columns = {field["type"]: frame["data"]["values"][i]
+                       for i, field in enumerate(frame["schema"]["fields"])}
+            pairs = list(zip(columns["time"], columns["number"], strict=True))
+            prior = [value for t, value in pairs if t < failure_start and value is not None]
+            recovered = [value for t, value in pairs if t > failure_end and value is not None]
+            if not prior or not recovered:
+                return None
+            assert all(value is None for t, value in pairs if failure_start <= t <= failure_end), pairs
+            assert recovered[-1] == restored[ref_id][0]
+            readback[ref_id] = {"samples_before": len(prior), "samples_after": len(recovered),
+                                "timestamps_in_gap": sum(failure_start <= t <= failure_end for t, _ in pairs),
+                                "explicit_nulls_in_gap": sum(value is None and failure_start <= t <= failure_end
+                                                             for t, value in pairs)}
+        return readback
+
+    return {"up_during_http_503": 0, "interval_ms": failure_end - failure_start,
+            "instant_during": failed, "instant_after": restored, "range": ready(actual_range)}
 
 
 def main():
@@ -92,7 +143,12 @@ def main():
             ready(reached_range_step)
         checks[str(phase)] = {"verified_subset": values, "unverified": history[gaps["refId"]],
                               "full_awaiting": full[old["refId"]], "up": 1}
-    print(json.dumps({"provisioned_panels": 10, "range_query_verified": True, "phases": checks}))
+    request("http://fixture:8080/3", b"")
+    ready(lambda: prom("fixture_phase") == [3])
+    time.sleep(3)
+    outage = check_scrape_loss(targets, old, gaps)
+    print(json.dumps({"provisioned_panels": 10, "range_query_verified": True, "phases": checks,
+                      "scrape_loss": outage}))
 
 
 if __name__ == "__main__":
