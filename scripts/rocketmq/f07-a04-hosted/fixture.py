@@ -20,6 +20,7 @@ import socketserver, ssl, sys
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain("/identity/tls.pem", "/identity/tls.key")
 ctx.set_alpn_protocols(["h2"])
+ctx.num_tickets = 0
 class Server(socketserver.BaseRequestHandler):
     def handle(self):
         with ctx.wrap_socket(self.request, server_side=True) as client:
@@ -37,12 +38,19 @@ class Relay(socketserver.BaseRequestHandler):
     def handle(self):
         with socket.create_connection((sys.argv[1], 8081), timeout=3,
                                       source_address=("198.51.100.2", 0)) as upstream:
-            while readable := select.select((upstream, self.request), (), (), 8)[0]:
+            sources = {self.request: upstream, upstream: self.request}
+            while sources:
+                readable, _, _ = select.select(tuple(sources), (), (), 8)
+                if not readable:
+                    raise TimeoutError("fixture relay did not close")
                 for source in readable:
+                    peer = sources[source]
                     data = source.recv(65536)
-                    if not data:
-                        return
-                    (upstream if source is self.request else self.request).sendall(data)
+                    if data:
+                        peer.sendall(data)
+                    else:
+                        sources.pop(source)
+                        peer.shutdown(socket.SHUT_WR)
 with socketserver.TCPServer(("192.0.2.2", 8081), Relay) as listener:
     print("ready", flush=True)
     listener.serve_forever()
