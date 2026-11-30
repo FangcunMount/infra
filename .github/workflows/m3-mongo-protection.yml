@@ -5,7 +5,7 @@ permissions:
   contents: read
 jobs:
   approval:
-    if: github.ref == 'refs/heads/codex/f06-mongo-consumption-hosted-20261130'
+    if: github.ref == 'refs/heads/codex/f06-mongo-oplog-coverage-20261201'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

@@ -22,7 +22,8 @@ const ops=admin.aggregate([
   {$match:{'command.renameCollection':{$in:['qs.rm_outbox','qs.qs_rm_outbox_history']}}}
 ],{maxTimeMS:1500}).toArray();
 const s=good(admin,{replSetGetStatus:1});
-const low=EXPECTED.before===null ? null : EJSON.deserialize(EXPECTED.before).ts;
+const anchor=EXPECTED.before===null ? null : EJSON.deserialize(EXPECTED.before);
+const low=anchor===null ? null : anchor.ts;
 const high=s.optimes.lastCommittedOpTime.ts;
 const local=admin.getSiblingDB('local');
 // Bound the scan by records before filtering. Sparse matches in the full oplog can time out.
@@ -30,15 +31,42 @@ const result=low===null ? {cursor:{firstBatch:[]}} : good(local,{find:'oplog.rs'
   projection:{_id:0,ns:1,op:1,ui:1,ts:1,t:1,'o.renameCollection':1,'o.to':1,'o.dropTarget':1},
   sort:{$natural:-1},limit:512,batchSize:512,singleBatch:true,maxTimeMS:2000,readConcern:{level:'local'}});
 const batch=result.cursor.firstBatch;
-const entries=batch.filter(r=>r.op==='c' && ['qs.$cmd','admin.$cmd'].includes(r.ns) &&
-  r.o?.renameCollection==='qs.rm_outbox' && r.o?.to==='qs.qs_rm_outbox_history' &&
-  r.ts.compare(low)>0 && r.ts.compare(high)<=0).map(r=>({
-  ts:r.ts,t:r.t,uuid:r.ui,
-  noDropTarget:r.o.dropTarget===undefined||r.o.dropTarget===false
-}));
+const pos=r=>({ts:r.ts,t:r.t});
+const known=['qs.rm_outbox','qs.qs_rm_outbox_history'];
+const related=batch.filter(r=>low!==null && r.op==='c' && typeof r.o?.renameCollection==='string'
+  && (known.includes(r.o.renameCollection) || known.includes(r.o.to)) && r.ts.compare(low)>0);
+const committed=related.filter(r=>r.ts.compare(high)<=0);
+const isForward=r=>['qs.$cmd','admin.$cmd'].includes(r.ns)
+  && r.o.renameCollection===known[0] && r.o.to===known[1];
+const asEntry=r=>({...pos(r),uuid:r.ui,noDropTarget:r.o.dropTarget===undefined||r.o.dropTarget===false});
+const forward=committed.filter(isForward);
+const entries=forward.map(asEntry);
+const pending=related.filter(r=>r.ts.compare(high)>0);
+const exactAnchor=low!==null && batch.some(r=>r.ts.compare(low)===0 &&
+  EJSON.stringify(r.t,{relaxed:false})===EJSON.stringify(anchor.t,{relaxed:false}));
+const span=low===null || batch.length===0 ? null : {
+  oldest:pos(batch[batch.length-1]), newest:pos(batch[0]),
+  anchorPresent:exactAnchor,
+  descending:batch.every((r,i)=>i===0 || batch[i-1].ts.compare(r.ts)>0),
+  otherCommittedRenames:committed.length-forward.length,
+  newerThanCommit:pending.length, pendingForward:pending.filter(isForward).map(asEntry),
+};
 print(JSON.stringify({names,active:ops.length,scanned:batch.length,committed:EJSON.serialize(s.optimes.lastCommittedOpTime,{relaxed:false}),
-                      renames:EJSON.serialize(entries,{relaxed:false})}));
+                      renames:EJSON.serialize(entries,{relaxed:false}),oplog_span:EJSON.serialize(span,{relaxed:false})}));
 '''
+
+def ts(record):
+    value = record['ts']['$timestamp']
+    return value['t'], value['i']
+
+
+def covers(observation, consumed):
+    span = observation['oplog_span']
+    lower = ts(consumed['before_rename_applied_optime'])
+    committed = ts(observation['committed'])
+    return (span is not None and span['anchorPresent'] is True and span['descending'] is True
+            and ts(span['oldest']) <= lower and max(lower, committed) <= ts(span['newest']))
+
 
 def classify(original, current, consumed, response, observation, dispatch_attempted):
     if observation['active']:
@@ -49,7 +77,9 @@ def classify(original, current, consumed, response, observation, dispatch_attemp
             return 'hold-protection-mismatch'
         if not consumed and not dispatch_attempted:
             return 'original-verified'
-        if response and response['ok'] == 0 and not response['writeConcernError'] and not observation['renames']:
+        if (response and response['ok'] == 0 and type(response.get('code')) is int and response['code'] > 0
+                and not response['writeConcernError'] and not observation['renames']
+                and observation['oplog_span']['newerThanCommit'] == 0):
             return 'original-verified'
         return 'hold-command-outcome-unknown'
     if names != {HISTORY}:
@@ -106,6 +136,13 @@ def capture():
         outcome = 'hold-command-active'
     elif first['names'] != last['names'] or set(last['names']) != set(current) & {ORIGINAL,HISTORY}:
         outcome = 'hold-layout-changed-during-readback'
+    elif consumed and not all(covers(row,consumed) for row in (first,last)):
+        outcome = 'hold-incomplete-oplog-coverage'
+    elif consumed and (any(row['oplog_span']['otherCommittedRenames'] for row in (first,last))
+                       or last['oplog_span']['newerThanCommit']
+                       or first['oplog_span']['newerThanCommit'] != len(first['oplog_span']['pendingForward'])
+                       or (first['oplog_span']['pendingForward'] and first['oplog_span']['pendingForward'] != last['renames'])):
+        outcome = 'hold-other-namespace-rename'
     else:
         outcome = classify(baseline,current,consumed,response,last,PACKET['dispatch_attempted'])
     receipt = {'operation':OP,'outcome':outcome,'source_catalog_sha256':PACKET['source_sha256'],

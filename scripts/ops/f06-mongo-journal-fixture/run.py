@@ -210,11 +210,17 @@ def fixture(root, cid, name, op):
         assert str(error) == "approval already consumed" and sha256(consumed.read_bytes()).hexdigest() == consumed_sha
     else:
         raise AssertionError("retry reached a fresh database command")
-    observer = scope(root, cid, name, op)
-    observer["PACKET"] = packet
-    with redirect_stdout(io.StringIO()) as stream:
-        exec(compile((HERE / "rename-outcome-remote.py").read_bytes(), "rename-outcome-remote.py", "exec"), observer)
-    observed = json.loads(stream.getvalue())
+    def observe():
+        observer = scope(root, cid, name, op)
+        observer["PACKET"] = packet
+        with redirect_stdout(io.StringIO()) as stream:
+            exec(compile((HERE / "rename-outcome-remote.py").read_bytes(), "rename-outcome-remote.py", "exec"), observer)
+        return json.loads(stream.getvalue())
+
+    observed = observe()
+    assert all(receipt["oplog_span"]["anchorPresent"] and receipt["oplog_span"]["descending"]
+               for receipt in (observed["before"], observed["after"]))
+    assert all(receipt["oplog_span"]["otherCommittedRenames"] == 0 for receipt in (observed["before"], observed["after"]))
     assert observed["outcome"] == "history-ready-for-independent-review" and observed["response"] is None
     assert observed["consumed_sha256"] == consumed_sha
     old_entry, = observed["after"]["renames"]
@@ -224,7 +230,40 @@ def fixture(root, cid, name, op):
     hist = current["qs_rm_outbox_history"]
     assert hist["uuid"] == before["rm_outbox"]["uuid"] and hist["bson"]["documents"] == 0
     assert catalog_bytes({"indexes": hist["indexes"]}) == catalog_bytes({"indexes": before["rm_outbox"]["indexes"]})
+    reverse = {
+        "renameCollection": COMMAND["to"], "to": COMMAND["renameCollection"],
+        "dropTarget": False, "writeConcern": COMMAND["writeConcern"],
+    }
+    assert mongo(cid, auth + "print(JSON.stringify(admin.runCommand("+json.dumps(reverse)+")));")["ok"] == 1
+    assert context["snapshot"](cid, True) == before
+    reverse_observed = observe()
+    assert reverse_observed["outcome"] == "hold-other-namespace-rename"
+    assert reverse_observed["after"]["oplog_span"]["otherCommittedRenames"] == 1
+
+    # Push the consumed bound out of the 512-record projection without touching
+    # the QS namespace, using only this local disposable replica-set database.
+    churn = mongo(cid, auth + r"""
+        const i=admin.getSiblingDB('fixture_churn');
+        const result=i.runCommand({insert:'churn',documents:[{_id:1,n:0}],writeConcern:{w:1}});
+        if(result.ok!==1)quit(30);
+        for(let n=1;n<=530;n++) {
+          const r=i.runCommand({update:'churn',updates:[{q:{_id:1},u:{$set:{n}}}],writeConcern:{w:1}});
+          if(r.ok!==1||r.nModified!==1)quit(31);
+        }
+        const r=i.runCommand({update:'churn',updates:[{q:{_id:1},u:{$set:{n:531}}}],
+           writeConcern:{w:'majority',j:true,wtimeout:5000}});
+        if(r.ok!==1||r.nModified!==1||r.writeConcernError)quit(32);
+        print(JSON.stringify({writes:532}));
+    """)
+    assert churn == {"writes": 532}
+    rolled = observe()
+    assert rolled["outcome"] == "hold-incomplete-oplog-coverage" and rolled["after"]["scanned"] == 512
+    assert rolled["after"]["oplog_span"]["anchorPresent"] is False
+    assert sha256(consumed.read_bytes()).hexdigest() == consumed_sha
     return dict(expired_refused_before_consumption=True, simultaneous_guard_processes=2,
+                readbacks={"majority":observed,"reverse":reverse_observed,"rolled":rolled},
+                pre_rename_anchor=json.loads(consumed.read_bytes())["before_rename_applied_optime"],
+                fixture_churn_writes=churn["writes"],
                 exclusive_consumption_records=1, successful_server_commands=1, majority_matching_entries=1,
                 response_lost_and_never_persisted=True, replay_refused=True, preserved_target_uuid_and_indexes=True,
                 retained_document_unchanged=True, outcome=observed["outcome"], consume_sha256=consumed_sha,
@@ -233,7 +272,7 @@ def fixture(root, cid, name, op):
 
 def main():
     assert os.environ["RUNNER_ENVIRONMENT"] == "github-hosted" and os.environ["RUNNER_ARCH"] == "X64"
-    assert os.environ["GITHUB_REF"] == "refs/heads/codex/f06-mongo-consumption-hosted-20261130"
+    assert os.environ["GITHUB_REF"] == "refs/heads/codex/f06-mongo-oplog-coverage-20261201"
     assert not os.environ.get("DOCKER_HOST") and not os.environ.get("DOCKER_CONTEXT")
     op = datetime.now(timezone.utc).strftime("f06-mongo-%Y%m%dt%H%M%Sz")
     name = op + "-journal-test"
