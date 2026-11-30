@@ -175,6 +175,15 @@ jobs:
           assert 'synthetic-private-argv' not in raw
           print(raw)
           PY
+      - name: Bound synthetic JVMs after Docker client disconnect
+        env:
+          JAVA_FIXTURE: eclipse-temurin:17-jre-jammy@sha256:b3054a20e1a851574cdb1692dd0db5310c647e62214a2a7abecbec1b9e3ae8f1
+        run: |
+          set -euo pipefail
+          umask 077
+          # shellcheck disable=SC2024
+          sudo -n /usr/bin/python3 -B "$PWD/scripts/ops/exercise-java-deadline.py" \
+            "$PWD/scripts/ops/sample-capacity-cgroups.py" "$JAVA_FIXTURE" > "$RUNNER_TEMP/cgroup-proof/java-deadlines.json"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
