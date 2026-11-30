@@ -1,29 +1,45 @@
-name: QS capacity public dependency startup
+name: QS capacity independent Linux Docker qualification
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   public-startup:
-    if: github.ref == 'refs/heads/codex/qs-capacity-public-startup-20261130'
+    if: github.ref == 'refs/heads/codex/qs-capacity-standalone-20261130'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Start the four pinned images on a hosted x64 runner
-        run: |
-          set -euo pipefail
-          umask 077
-          python3 -B scripts/rocketmq/qs_capacity_hosted_public.py > startup.json 2> startup.stderr
-          cat startup.json
+      - uses: actions/checkout@v6
+        with:
+          repository: FangcunMount/infra
+          ref: 728a6008fbd06690dd467a0a77fe24d70a27468d
+          path: .host-inputs/infra
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: FangcunMount/iam
+          ref: 1b84100967b8241804193d5c4f9586542c2cecd8
+          path: .host-inputs/iam
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: FangcunMount/qs-server
+          ref: 7014c24db0c6b57c130112752857b2bec0b9bc7d
+          path: .host-inputs/qs
+          persist-credentials: false
+      - name: Start the public dependencies on a separate overlayfs daemon
+        run: bash scripts/rocketmq/qs_capacity_owned_daemon.sh
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: qs-capacity-public-startup-${{ github.sha }}
+          name: qs-capacity-standalone-${{ github.run_id }}
           path: |
             startup.json
             startup.stderr
+            cleanup.json
+            source-revisions.json
           if-no-files-found: error
           retention-days: 14

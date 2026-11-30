@@ -7,8 +7,11 @@ import shutil
 import subprocess
 from time import monotonic, sleep
 
+from qs_capacity_fixture_host import Binding
 
-BRANCH = 'refs/heads/codex/qs-capacity-public-startup-20261130'
+
+BRANCH = 'refs/heads/codex/qs-capacity-standalone-20261130'
+DOCKER = None
 LABEL = 'org.fangcunmount.qs.public-capacity-preflight'
 ROOT = Path(__file__).resolve().parent
 
@@ -19,7 +22,8 @@ def require(condition, message):
 
 
 def docker(*args, timeout=15, check=True):
-    return subprocess.run(['docker', *args], capture_output=True, text=True, timeout=timeout, check=check)
+    require(DOCKER is not None, 'explicit owned daemon required')
+    return subprocess.run([*DOCKER, *args], capture_output=True, text=True, timeout=timeout, check=check)
 
 
 def only(result):
@@ -94,6 +98,7 @@ def probe(name, cid):
 
 
 def main():
+    global DOCKER
     env = os.environ
     require(env.get('GITHUB_ACTIONS') == 'true' and env.get('RUNNER_ENVIRONMENT') == 'github-hosted'
             and env.get('RUNNER_OS') == 'Linux' and env.get('RUNNER_ARCH') == 'X64'
@@ -104,7 +109,16 @@ def main():
     owner = run + '-' + attempt
     images = json.loads((ROOT / 'qs-capacity-public-images.json').read_bytes())
     require(set(images) == set(START), 'exactly four public images are expected')
+    binding = Binding.load(env['QS_CAPACITY_HOST_BINDING'])
+    require(binding.verified() == 'amd64', 'formal Linux binding refused the owned daemon')
+    DOCKER = binding.command()
     engine = json.loads(docker('info', '--format', '{{json .}}').stdout)
+    require(engine['ID'] != env['QS_SYSTEM_ENGINE_ID'] and engine['DockerRootDir'] == env['QS_OWNED_DOCKER_ROOT'],
+            'bound fixture is not the independent daemon')
+    require(engine['Driver'] == 'overlayfs'
+            and ['driver-type', 'io.containerd.snapshotter.v1'] in engine['DriverStatus'],
+            'expected containerd overlayfs image store')
+    require(engine['CgroupVersion'] == '2', 'expected real cgroup v2')
     require(engine['OSType'] == 'linux' and engine['Architecture'] == 'x86_64', 'unexpected engine platform')
     store = engine['DockerRootDir']
     scratch = env['RUNNER_TEMP']
@@ -150,11 +164,14 @@ def main():
     finally:
         for cid in reversed(containers.values()):
             docker('rm', '-f', '-v', cid)
-    require(not docker('ps', '-aq', '--filter', f'label={LABEL}={owner}').stdout.strip(), 'owned probe remains')
+    require(not docker('ps', '-aq').stdout.strip(), 'owned probe contains a leftover container')
     print(json.dumps({
         'schema': 'qs-capacity-hosted-public/v1', 'source': env['GITHUB_SHA'],
         'cpu_count': len(os.sched_getaffinity(0)), 'engine_memory_bytes': engine['MemTotal'],
         'engine_version': engine['ServerVersion'], 'engine_driver': engine['Driver'],
+        'isolated_binding_verified': True, 'distinct_system_daemon': True,
+        'cgroup_version': engine['CgroupVersion'], 'containerd_overlayfs': True,
+        'all_images_native_amd64': True, 'port_bindings': 0,
         'free_bytes': {'before_pulls': initial_free, 'after_pulls': after_pulls, 'after_start': after_start},
         'images': rows, 'owned_containers_removed': True, 'private_inputs_transferred': False,
         'production_access': False, 'formal_capacity_run_executed': False,
