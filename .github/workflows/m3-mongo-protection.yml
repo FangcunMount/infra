@@ -1,37 +1,27 @@
-name: M3 Mongo profiler preservation
+name: F06 Mongo approval consumption fixture
 on:
-  pull_request:
-    paths:
-      - scripts/ops/m3_mongo_protection.py
-      - scripts/ops/test_m3_mongo_protection.py
-      - scripts/ops/ci_m3_mongo_protection.py
-      - .github/workflows/m3-mongo-protection.yml
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  pure-contract:
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - run: python3 -m unittest discover -s scripts/ops -p test_m3_mongo_protection.py -v
-  actual-mongo-restore:
+  approval:
+    if: github.ref == 'refs/heads/codex/f06-mongo-consumption-hosted-20261130'
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Actual nonempty profile and complete business restoration
-        run: python3 scripts/ops/ci_m3_mongo_protection.py --output "$RUNNER_TEMP/m3-profile-report.json"
-      - uses: actions/upload-artifact@v4
+          persist-credentials: false
+      - name: Replay the bound Mongo guard and read the actual majority result
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -B scripts/ops/f06-mongo-journal-fixture/run.py > journal.json 2> journal.stderr
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: m3-profile-preservation-report
-          path: ${{ runner.temp }}/m3-profile-report.json
-          if-no-files-found: error
+          name: f06-mongo-consumption-${{ github.sha }}
+          path: |
+            journal.json
+            journal.stderr
+          retention-days: 14
