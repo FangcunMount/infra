@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
@@ -62,6 +63,12 @@ def main():
             config.write_text("global:\n  scrape_interval: 1s\n  scrape_timeout: 1s\n"
                               "scrape_configs:\n- job_name: qs-apiserver\n"
                               "  static_configs:\n  - targets: ['fixture:8080']\n")
+            # Docker mounts only these synthetic files. The two images run as
+            # different unprivileged users inside the private fixture.
+            for folder in (share, share / "dashboards", share / "datasources"):
+                folder.chmod(0o755)
+            for file in (config, share / "dashboards/provider.yml", share / "datasources/prometheus.yml"):
+                file.chmod(0o644)
             exporter, runner = HERE / "exporter.py", HERE / "read_dashboard.py"
             start("fixture", PYTHON, "python3", "-B", "/test/exporter.py",
                   options=(*bind(exporter, "/test/exporter.py"), *bind(runner, "/test/read_dashboard.py")))
@@ -76,13 +83,13 @@ def main():
                 "-e", "GF_USERS_ALLOW_SIGN_UP=false", "-e", "GF_ANALYTICS_REPORTING_ENABLED=false",
                 "-e", "GF_ANALYTICS_CHECK_FOR_UPDATES=false",
             ))
-            sha, _ = docker("exec", prom, "sha256sum", "/bin/prometheus").split()
-            assert sha == "300e3d0c27c23d0e02b0e86cc9cfd4723a29bd9ec7249118b2f7889633acf24b"
             try:
+                sha, _ = docker("exec", prom, "sha256sum", "/bin/prometheus").split()
+                assert sha == "300e3d0c27c23d0e02b0e86cc9cfd4723a29bd9ec7249118b2f7889633acf24b"
                 evidence = json.loads(docker("exec", containers[0], "python3", "-B", "/test/read_dashboard.py", timeout=90))
-            except subprocess.SubprocessError:
+            except (subprocess.SubprocessError, AssertionError):
                 for identifier in containers:
-                    print(docker("logs", "--tail", "15", identifier), file=__import__("sys").stderr)
+                    print(docker("logs", "--tail", "15", identifier), file=sys.stderr)
                 raise
     finally:
         if containers:
