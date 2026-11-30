@@ -16,6 +16,18 @@ APPLICATIONS = {'api', 'collection', 'worker'}
 COMPOSE_DEPS = ('mysql', 'redis', 'mongo', 'nameserver')
 CGROUP = Path('/sys/fs/cgroup')
 PROC = Path('/proc')
+MAX_BROKER_PROCESSES = 128
+MAX_COMMAND_BYTES = 16384
+JAVA_ROLES = {
+    b'org.apache.rocketmq.broker.BrokerStartup': 'broker_main',
+    b'OffsetFenceProbe': 'offset_fence',
+    b'org.apache.rocketmq.tools.command.MQAdminStartup': 'mqadmin',
+}
+JAVA_OPTIONS_WITH_VALUE = frozenset((
+    b'-cp', b'-classpath', b'--class-path', b'-p', b'--module-path',
+    b'--upgrade-module-path', b'--add-modules', b'--add-exports', b'--add-opens',
+    b'--add-reads', b'--limit-modules', b'--patch-module',
+))
 
 
 def require(ok, message):
@@ -89,7 +101,55 @@ def counters(path, selected=None):
     return values
 
 
-def sample(row):
+def java_role(raw):
+    if not raw or len(raw) > MAX_COMMAND_BYTES:
+        return 'unclassified'
+    executable, *arguments = raw.rstrip(b'\0').split(b'\0')
+    if executable.rsplit(b'/', 1)[-1] != b'java':
+        return 'unclassified'
+    tokens = iter(arguments)
+    for option in tokens:
+        if option in JAVA_OPTIONS_WITH_VALUE:
+            next(tokens, None)
+        elif option in (b'-jar', b'-m', b'--module') or option.startswith((b'@', b'--module=')):
+            return 'unclassified'
+        elif not option.startswith(b'-'):
+            return JAVA_ROLES.get(option, 'unclassified')
+    return 'unclassified'
+
+
+def broker_java(path, row):
+    try:
+        with (path / 'cgroup.procs').open() as file:
+            pids = [int(item) for item in file.read(8193).split()]
+    except (OSError, ValueError) as error:
+        return {'sample_error': type(error).__name__}
+    if len(pids) > MAX_BROKER_PROCESSES:
+        return {'sample_error': 'process_budget_exceeded'}
+    members = []
+    unavailable = 0
+    for pid in sorted(set(pids)):
+        proc = PROC / str(pid)
+        try:
+            binding = process_binding(pid, row['container'])
+            if binding[1:] != (row['path'], row['device'], row['inode']):
+                unavailable += 1
+                continue
+            if (proc / 'comm').read_text().strip() != 'java':
+                continue
+            with (proc / 'cmdline').open('rb') as file:
+                role = java_role(file.read(MAX_COMMAND_BYTES + 1))
+            rss, = [int(line.split()[1]) for line in (proc / 'status').read_text().splitlines()
+                    if line.startswith('VmRSS:')]
+            require(process_binding(pid, row['container']) == binding, 'Java process identity changed during read')
+            members.append({'pid':pid, 'starttime_ticks':binding[0], 'role':role, 'rss_kib':rss,
+                            'container_initial_process':pid == row['pid']})
+        except (OSError, ValueError, IndexError):
+            unavailable += 1
+    return {'direct_processes':len(set(pids)), 'unavailable':unavailable, 'members':members}
+
+
+def sample(row, *, track_java=False):
     path = Path(row['path'])
     expected = row['starttime_ticks'], row['path'], row['device'], row['inode']
     try:
@@ -101,6 +161,8 @@ def sample(row):
             'cpu_stat': counters(path / 'cpu.stat'),
             'pids_current': scalar(path / 'pids.current'),
         }
+        if track_java:
+            value['java_processes'] = broker_java(path, row)
         require(process_binding(row['pid'], row['container']) == expected, 'process changed during read')
         return value
     except (OSError, ValueError, IndexError) as exc:
@@ -130,7 +192,7 @@ def main():
         while not (directory / 'resource-monitor-stop').exists() and (args.count is None or observed < args.count):
             started = time.monotonic()
             when = datetime.now(timezone.utc).isoformat()
-            samples = {role: sample(row) for role, row in bindings.items()}
+            samples = {role: sample(row, track_java=role == 'broker') for role, row in bindings.items()}
             duration = (time.monotonic() - started) * 1000
             out.write(json.dumps(dict(observed_at=when, duration_ms=duration, containers=samples), separators=(',', ':')) + '\n')
             observed += 1

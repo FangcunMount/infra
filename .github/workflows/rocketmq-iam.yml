@@ -91,6 +91,90 @@ jobs:
                         redis_disappearance_explicit=True)
           (root / 'verification.json').write_text(json.dumps(report, indent=2) + '\n')
           PY
+      - name: Attribute real Java child processes without exporting their command lines
+        env:
+          JAVA_FIXTURE: eclipse-temurin:17-jre-jammy@sha256:b3054a20e1a851574cdb1692dd0db5310c647e62214a2a7abecbec1b9e3ae8f1
+        run: |
+          set -euo pipefail
+          umask 077
+          folder="$RUNNER_TEMP/cgroup-proof"
+          classes="$RUNNER_TEMP/jvm-role-classes"
+          mkdir -m 0755 "$classes"
+          export classes
+          declare -a sources=()
+          for name in org.apache.rocketmq.broker.BrokerStartup OffsetFenceProbe org.apache.rocketmq.tools.command.MQAdminStartup UnknownProbe; do
+            class=${name##*.}
+            package=${name%.*}
+            java="$classes/$class.java"
+            if [[ "$package" != "$name" ]]; then printf 'package %s;\n' "$package" > "$java"; fi
+            printf 'public class %s { public static void main(String[] args) throws Exception { Thread.sleep(90000); } }\n' "$class" >> "$java"
+            sources+=("$java")
+          done
+          javac --release 17 -d "$classes" "${sources[@]}"
+          docker pull "$JAVA_FIXTURE"
+          docker ps -aq --no-trunc | sort > "$folder/java-before.txt"
+          cid=
+          cleanup() {
+            local result=$?
+            trap - EXIT
+            if [[ -n "$cid" ]]; then docker rm -f "$cid" > /dev/null || result=1; fi
+            docker ps -aq --no-trunc | sort > "$folder/java-after.txt"
+            cmp "$folder/java-before.txt" "$folder/java-after.txt" || result=1
+            printf '%s\n' "$result" > "$folder/java-teardown.exit"
+            exit "$result"
+          }
+          trap cleanup EXIT
+          java_options=(-Xmx16m -XX:ActiveProcessorCount=1 -XX:+UseSerialGC -cp /probe)
+          cid=$(docker run -d --network none --memory 256m --memory-swap 256m --cpus 0.5 \
+            --mount "type=bind,src=$classes,dst=/probe,readonly" --entrypoint /opt/java/openjdk/bin/java \
+            "$JAVA_FIXTURE" "${java_options[@]}" org.apache.rocketmq.broker.BrokerStartup)
+          for class in OffsetFenceProbe org.apache.rocketmq.tools.command.MQAdminStartup UnknownProbe; do
+            docker exec -d "$cid" /opt/java/openjdk/bin/java "${java_options[@]}" "$class" synthetic-private-argv
+          done
+          pid=$(docker inspect --format '{{.State.Pid}}' "$cid")
+          # Keep the artifact owned by the runner; privilege is only for proc reads.
+          # shellcheck disable=SC2024
+          sudo -n /usr/bin/python3 -B - "$PWD/scripts/ops/sample-capacity-cgroups.py" "$cid" "$pid" > "$folder/java-samples.json" <<'PY'
+          from collections import Counter
+          import json
+          import runpy
+          import statistics
+          import sys
+          import time
+
+          program, cid, pid = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          api = runpy.run_path(program)
+          start, path, device, inode = api['process_binding'](pid, cid)
+          row = dict(container=cid, pid=pid, starttime_ticks=start, path=path, device=device, inode=inode)
+          roles = {'broker_main':1, 'offset_fence':1, 'mqadmin':1, 'unclassified':1}
+          for _ in range(40):
+              sample = api['sample'](row, track_java=True)
+              java = sample.get('java_processes', {})
+              if Counter(item['role'] for item in java.get('members', [])) == roles:
+                  break
+              time.sleep(0.25)
+          else:
+              raise AssertionError('four actual JVM roles were not observed')
+          captures, durations = [], []
+          for _ in range(12):
+              started = time.perf_counter()
+              datum = api['sample'](row, track_java=True)
+              durations.append((time.perf_counter() - started) * 1000)
+              java = datum['java_processes']
+              assert java['unavailable'] == 0
+              assert Counter(item['role'] for item in java['members']) == roles
+              main, = [item for item in java['members'] if item['container_initial_process']]
+              assert main['pid'] == pid and main['role'] == 'broker_main'
+              assert all(item['rss_kib'] > 0 for item in java['members'])
+              captures.append(datum)
+              time.sleep(0.1)
+          assert len({tuple((item['pid'],item['starttime_ticks']) for item in row['java_processes']['members'])
+                      for row in captures}) == 1
+          raw = json.dumps(dict(samples=captures, median_ms=statistics.median(durations),
+                                max_ms=max(durations), java17_fixture=True))
+          assert 'synthetic-private-argv' not in raw
+          print(raw)
+          PY
       - uses: actions/upload-artifact@v7
         if: always()
         with:
