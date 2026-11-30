@@ -1,28 +1,22 @@
-name: F07 A04 hosted real network path
+name: F07 A04 observer on Docker 29.4.1 overlayfs
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   path:
-    if: github.ref == 'refs/heads/codex/f07-a04-hosted-path-20261130'
+    if: github.ref == 'refs/heads/codex/f07-a04-overlayfs-20261130'
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Run the exact A04 observer against isolated Linux Docker networks
+      - name: Run the exact A04 observer in the isolated overlayfs daemon
         run: |
           set -euo pipefail
           umask 077
-          run_observer() {
-            sudo -n /usr/bin/env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
-              RUNNER_ARCH="$RUNNER_ARCH" GITHUB_REF="$GITHUB_REF" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
-              GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" GITHUB_SHA="$GITHUB_SHA" \
-              /usr/bin/python3 -B scripts/rocketmq/f07-a04-hosted/fixture.py
-          }
-          run_observer > qualification.json 2> qualification.stderr
+          bash scripts/rocketmq/f07-a04-hosted/run-nested.sh > qualification.json 2> qualification.stderr
       - uses: actions/upload-artifact@v7
         if: always()
         with:

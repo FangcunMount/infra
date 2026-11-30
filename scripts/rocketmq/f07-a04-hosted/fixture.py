@@ -13,7 +13,7 @@ import time
 
 from relay_tcp_path import inspect_container, require
 
-IMAGE = "docker.io/library/python@sha256:a61cbd76a882645de7f91423329fe43a67eed60d7da24f9e5331414bb3618b20"
+IMAGE = "f07-a04-fixture:python"
 DOCKER = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
 BACKEND = r"""
 import socketserver, ssl, sys
@@ -76,7 +76,7 @@ def wait_log(container, expected):
 def main():
     require(os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
             and os.environ["RUNNER_OS"] == "Linux" and os.environ["RUNNER_ARCH"] == "X64"
-            and os.environ["GITHUB_REF"] == "refs/heads/codex/f07-a04-hosted-path-20261130"
+            and os.environ["GITHUB_REF"] == "refs/heads/codex/f07-a04-overlayfs-20261130"
             and os.geteuid() == 0, "a disposable GitHub-hosted Linux x64 job is required")
     run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
     require(all(re.fullmatch("[0-9]+", part) for part in (run, attempt)), "invalid hosted run ID")
@@ -98,8 +98,11 @@ def main():
         containers.append(container)
         return container
 
-    docker("pull", "--platform", "linux/amd64", IMAGE, timeout=150)
     server = json.loads(docker("version", "--format", "{{json .Server}}"))
+    engine = json.loads(docker("info", "--format", "{{json .}}"))
+    require((server["Version"], server["ApiVersion"], engine["Driver"],
+             dict(engine["DriverStatus"])["driver-type"]) ==
+            ("29.4.1", "1.54", "overlayfs", "io.containerd.snapshotter.v1"), "unexpected fixture Docker.")
     with TemporaryDirectory(prefix=prefix + "-") as private:
         root = Path(private)
         identity = root / "identity"
@@ -181,7 +184,8 @@ def main():
             and not docker("network", "ls", "-q", "--filter", f"label={label}"),
             "owned fixture resources remained after cleanup")
     print(json.dumps({"schema": "f07-r03-a04-hosted-path/v1", "source": os.environ["GITHUB_SHA"],
-                      "engine": server["Version"], "api": server["ApiVersion"],
+                      "engine": server["Version"], "api": server["ApiVersion"], "storage_driver": engine["Driver"],
+                      "snapshotter": dict(engine["DriverStatus"])["driver-type"],
                       "hosted_fixture": True, "serverd_qualification_completed": False,
                       "production_access": False, "owned_resources_removed": True,
                       "candidate_default_ipv4_route_absent": True, "cases": cases}, indent=2))
