@@ -83,8 +83,13 @@ def main():
         history = from_grafana([gaps], now - 2000, now, instant=True)
         assert history[gaps["refId"]] == ([] if phase == 4 else [51]), history
         if phase == 3:
-            ranged = from_grafana(targets, now - 3000, now, instant=False)
-            assert ranged["A"][-1:] == [7] and ranged["B"][-1:] == [2], ranged
+            # Grafana aligns range times to its evaluation step. Wait until
+            # a range evaluation can include the independently observed scrape.
+            def reached_range_step():
+                end = int(time.time() * 1000)
+                ranged = from_grafana(targets, end - 15000, end, instant=False)
+                return ranged["A"][-1:] == [7] and ranged["B"][-1:] == [2]
+            ready(reached_range_step)
         checks[str(phase)] = {"verified_subset": values, "unverified": history[gaps["refId"]],
                               "full_awaiting": full[old["refId"]], "up": 1}
     print(json.dumps({"provisioned_panels": 10, "range_query_verified": True, "phases": checks}))
