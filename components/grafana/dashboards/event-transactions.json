@@ -489,6 +489,73 @@
       "title": "QS commands with unverified transaction anchors",
       "type": "timeseries",
       "description": "统计成功读取的非退役命令中缺失或冲突的事务锚点。0 表示当次实读未发现缺口，缺样表示未取得证据。此计数不区分历史集合或当前命令，历史分类和业务回执另行签收。"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "showPoints": "auto",
+            "spanNulls": false
+          },
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "不可用",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 40
+      },
+      "id": 10,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "qs_server_ai_mq_verified_anchor_commands",
+          "legendFormat": "已核验命令 / {{instance}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "qs_server_ai_mq_verified_anchor_awaiting_command_receipts",
+          "legendFormat": "其中待 AI 回执 / {{instance}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "QS business receipts within verified transaction anchors",
+      "type": "timeseries",
+      "description": "对照已核对事务凭证的命令数和其中待 AI 终态准入回执数。缺失或冲突的事务锚点计入上一面板。该子集的零值仅代表已核验命令，缺样表示未取得读回。"
     }
   ],
   "refresh": "30s",
