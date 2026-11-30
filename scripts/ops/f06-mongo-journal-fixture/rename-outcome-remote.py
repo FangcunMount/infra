@@ -22,7 +22,7 @@ const ops=admin.aggregate([
   {$match:{'command.renameCollection':{$in:['qs.rm_outbox','qs.qs_rm_outbox_history']}}}
 ],{maxTimeMS:1500}).toArray();
 const s=good(admin,{replSetGetStatus:1});
-const anchor=EXPECTED.before===null ? null : EJSON.deserialize(EXPECTED.before);
+const anchor=EXPECTED.before===null ? null : EJSON.deserialize(EXPECTED.before,{relaxed:false});
 const low=anchor===null ? null : anchor.ts;
 const high=s.optimes.lastCommittedOpTime.ts;
 const local=admin.getSiblingDB('local');
