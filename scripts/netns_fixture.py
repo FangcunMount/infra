@@ -230,9 +230,15 @@ def main():
         return docker("exec", "-e", "DOCKER_HOST=unix://" + SOCKET, name, "docker", *args, timeout=timeout)
 
     created = False
+    socket_volume = name + "-sock"
+    assert socket_volume not in docker("volume", "ls", "--format", "{{.Name}}").splitlines()
+    volume_created = False
     try:
+        docker("volume", "create", "--label", f"{label}={name}", socket_volume)
+        volume_created = True
         docker("run", "-d", "--name", name, "--label", f"{label}={name}", "--network", "none",
-               "--privileged", "--entrypoint", "dockerd", DIND, "-H", "unix://" + SOCKET,
+               "--privileged", "--mount", f"type=volume,source={socket_volume},target=/r03",
+               "--entrypoint", "dockerd", DIND, "-H", "unix://" + SOCKET,
                "--feature", "containerd-snapshotter=true")
         created = True
         outer = get_one(docker("inspect", name))
@@ -245,7 +251,8 @@ def main():
             except subprocess.CalledProcessError:
                 time.sleep(1)
         else:
-            raise RuntimeError("nested daemon did not start")
+            details = docker("logs", "--tail", "24", name)
+            raise RuntimeError("nested daemon did not start\n" + details)
         assert version["Version"] == "29.4.1" and version["ApiVersion"] == "1.54"
         with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
             scratch = Path(tmp)
@@ -349,6 +356,10 @@ def main():
             assert get_one(docker("inspect", name))["Config"]["Labels"][label] == name
             docker("container", "rm", "-fv", name)
             assert name not in docker("ps", "-a", "--format", "{{.Names}}").splitlines()
+        if volume_created:
+            assert get_one(docker("volume", "inspect", socket_volume))["Labels"][label] == name
+            docker("volume", "rm", socket_volume)
+            assert socket_volume not in docker("volume", "ls", "--format", "{{.Name}}").splitlines()
         docker("image", "rm", image)
     print(json.dumps(report | {"outer_daemon_removed": True, "at_utc": datetime.now(timezone.utc).isoformat()}, indent=2))
 
