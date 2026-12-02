@@ -23,7 +23,7 @@ def plan(owner='qs.mysql'):
                        network_members={'e'*64: {'endpoint_id': 'f'*64, 'ipv4_address': '192.0.2.3/28'}},
                        transport_gate={'id': '8'*32, 'marker_sha256': '9'*64,
                                        'hosts': {'ns.internal': '100.70.90.2', 'db.internal': '100.70.90.3'}}),
-        relay=dict(container_id='e'*64, image_id='sha256:'+'1'*64, started_at='t0',
+        relay=dict(container_id='e'*64, image_id='sha256:'+'1'*64, started_at='t0', user='101:101',
                    endpoint_id='f'*64, ipv4_interface='192.0.2.3/28', runtime_sha256='2'*64,
                    configuration={'source': '/run/owned.json', 'destination': '/etc/relay.json', 'sha256': '3'*64}),
         routes=[dict(address=peer, port=p, relay_port=p) for peer, p in [
@@ -57,6 +57,29 @@ class TransportPlanTests(unittest.TestCase):
                 mutate(value)
                 with self.assertRaises(BoundaryError):
                     transport.inputs(value)
+
+    def test_relay_requires_an_explicit_numeric_nonroot_user_and_group(self):
+        value = plan()
+        transport.inputs(value)
+        value['relay']['user'] = '3000:3000'
+        transport.inputs(value)
+        for user in ('0:101', '101:0', 'nginx:nginx', '101', '0101:101', '4294967295:101'):
+            with self.subTest(user=user):
+                value['relay']['user'] = user
+                with self.assertRaisesRegex(BoundaryError, 'non-root relay UID and GID'):
+                    transport.inputs(value)
+        del value['relay']['user']
+        with self.assertRaisesRegex(BoundaryError, 'exact reviewed relay required'):
+            transport.inputs(value)
+
+    def test_relay_runtime_uid_must_match_the_review(self):
+        relay = plan()['relay']
+        row = {'Id': relay['container_id'], 'Image': relay['image_id'],
+               'State': {'Running': True, 'StartedAt': relay['started_at']},
+               'Config': {'User': '3000:3000'}, 'HostConfig': {'ReadonlyRootfs': True}}
+        with patch.object(transport, 'inspect', return_value=row):
+            with self.assertRaisesRegex(BoundaryError, 'reviewed relay sandbox differs'):
+                transport.check_relay(relay)
 
     def test_additional_broker_address_is_preserved_as_separately_reviewed_route(self):
         value = plan()
