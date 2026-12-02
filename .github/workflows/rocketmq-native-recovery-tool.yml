@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   fixed-release-pure-contracts:
-    if: github.ref_name != 'codex/f07-b02-field-image-ci-20261202'
+    if: github.ref_name != 'codex/f07-b02-relay-user-image-ci-20261202'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -86,11 +86,11 @@ jobs:
           retention-days: 14
 
   field-image-build:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/f07-b02-field-image-ci-20261202'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/f07-b02-relay-user-image-ci-20261202'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      PRODUCT_SHA: 0b0733849d5ac73a0dd1e8c5d825a6f3c3223ad2
+      PRODUCT_SHA: 729ec83e2e2fc29fd9a6fce4765ae9f6e4aa7ffe
       GOWORK: off
       GOTOOLCHAIN: local
       GOFLAGS: -mod=readonly
