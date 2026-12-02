@@ -2,30 +2,26 @@
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
-import ipaddress
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import time
+import tempfile
 
-from ci_coordinated_recovery import (
-    CoordinatedRecovery, RECOVERY_BROKER_IP, RECOVERY_MONGO_HOST,
-    RECOVERY_MYSQL_HOST, RECOVERY_NAMESERVER_HOST,
-)
+from ci_coordinated_recovery import CoordinatedRecovery, RECOVERY_BROKER_IP, RECOVERY_MONGO_HOST, RECOVERY_MYSQL_HOST, RECOVERY_NAMESERVER_HOST
 from final_image_candidate import ci_guard
 from native_recovery_container import (
-    TRANSPORT_GATE_MOUNT, TRANSPORT_GATE_PLAN, TRANSPORT_GATE_ROOT, runtime_command,
-    transport_gate_directory, transport_hosts,
+    TRANSPORT_GATE_PLAN, TRANSPORT_GATE_ROOT,
 )
+from native_recovery_transport import SCHEMA, relay_snapshot
 from start_boundary import _digest, _encoded
 
 ENV = 'GITHUB_ACTIONS,GITHUB_REPOSITORY,GITHUB_REF,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_ARCH'
-AI_REF = 'refs/heads/codex/f07-b02-ai-original-routed-20261202'
-QS_REF = 'refs/heads/codex/f07-b02-qs-original-routed-20261202'
-DATABASES = {'mysql': ('3306', RECOVERY_MYSQL_HOST), 'mongo': ('27017', RECOVERY_MONGO_HOST)}
+QS_REF = 'refs/heads/codex/f07-b02-field-transport-qs-ci-20261202'
+DATABASES = {'qs.mysql': ('mysql', '3306', RECOVERY_MYSQL_HOST),
+             'qs.mongo': ('mongo', '27017', RECOVERY_MONGO_HOST)}
 LABEL = 'codex.f07.routed-project'
 RELAY = '192.0.2.3'
 PEERS = 'docker.io/library/python@sha256:a61cbd76a882645de7f91423329fe43a67eed60d7da24f9e5331414bb3618b20'
@@ -33,7 +29,8 @@ RELAY_CODE = """
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 from threading import Thread
 import json, select, socket, sys, time
-targets=json.loads(sys.argv[1])
+with open(sys.argv[1]) as config:
+    targets=json.load(config)
 class Relay(BaseRequestHandler):
     def handle(self):
         port=self.server.server_address[1]
@@ -65,10 +62,8 @@ time.sleep(1400)
 
 def guard():
     ci_guard(os.environ)
-    assert os.environ.get('GITHUB_REPOSITORY') == 'FangcunMount/infra'
-    ref = os.environ.get('GITHUB_REF')
-    assert ref in (AI_REF, QS_REF)
-    return ref
+    assert os.environ.get('GITHUB_REPOSITORY') == 'FangcunMount/infra' and os.environ.get('GITHUB_REF') == QS_REF
+    return QS_REF
 
 
 def cmd(*args, text=None, timeout=7, fds=()):
@@ -87,160 +82,85 @@ def inspect(kind, item):
     return record
 
 
-def normalized(rules):
-    return '\n'.join(re.sub(r'\[\d+:\d+\]', '[0:0]', line)
-                     for line in rules.splitlines() if not line.startswith('#'))
+def relay_config(project):
+    assert re.fullmatch(r'rocketmq-m2-[a-f0-9]{12}', project)
+    return TRANSPORT_GATE_ROOT / (project + '-relay.json')
 
 
-def publish(path, data):
-    staged=path.with_name('.'+path.name+'.staged')
-    with os.fdopen(os.open(staged, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o444), 'wb') as f:
-        f.write(data); f.flush(); os.fsync(f.fileno())
-    os.link(staged,path)
-    staged.unlink()
-    fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def configure(fd, candidate, mapping):
-    def scoped(*args, **kwargs):
-        return cmd('/usr/bin/nsenter', '--net=/proc/self/fd/'+str(fd), *args, fds=(fd,), **kwargs)
-
-    assert 'F07_GATE' not in normalized(scoped('/usr/sbin/iptables-save'))
-    assert not json.loads(scoped('/usr/sbin/ip','-j','-4','route','show','default'))
-    links=json.loads(scoped('/usr/sbin/ip','-j','-4','address','show'))
-    iface,=[row['ifname'] for row in links if candidate in {item['local'] for item in row.get('addr_info',())}]
-    assert re.fullmatch('[a-zA-Z0-9]+',iface)
-    destinations=sorted(set(mapping.values()))
-    scoped('/usr/sbin/ip','-4','-batch','-',text=''.join(f'route add {ip}/32 via {RELAY} dev {iface}\n' for ip in destinations))
-    rules={'nat': [], 'filter': []}
-    for port, ip in mapping.items():
-        base=['-p','tcp','--dport',port]
-        rules['nat'].append(['-d',ip+'/32',*base,'-j','DNAT','--to-destination',RELAY+':'+port])
-        rules['filter'].append(['-d',RELAY+'/32',*base,'-m','conntrack','--ctstate','DNAT','--ctorigdst',ip,
-                              '--ctorigdstport',port,'-j','ACCEPT'])
-    rules['filter'].append(['-j','REJECT'])
-    batch=[]
-    for table, entries in rules.items():
-        batch.extend((f'*{table}',':F07_GATE - [0:0]','-I OUTPUT 1 -j F07_GATE'))
-        batch.extend('-A F07_GATE '+shlex.join(rule) for rule in entries)
-        batch.append('COMMIT')
-    scoped('/usr/sbin/iptables-restore','--noflush',text='\n'.join(batch)+'\n')
-    for table, entries in rules.items():
-        output=scoped('/usr/sbin/iptables','-t',table,'-S','OUTPUT').splitlines()
-        assert [r for r in output if r.startswith('-A OUTPUT ')][0]=='-A OUTPUT -j F07_GATE'
-        actual=scoped('/usr/sbin/iptables','-t',table,'-S','F07_GATE').splitlines()
-        assert sum(r.startswith('-A F07_GATE ') for r in actual)==len(entries)
-        for rule in entries:
-            scoped('/usr/sbin/iptables','-t',table,'-C','F07_GATE',*rule)
-    for address in destinations:
-        route,=json.loads(scoped('/usr/sbin/ip','-j','-4','route','get',address))
-        assert (route['gateway'],route['dev'],route['prefsrc'])==(RELAY,iface,candidate)
-    assert not json.loads(scoped('/usr/sbin/ip','-j','-4','route','show','default'))
-    return sha256(normalized(scoped('/usr/sbin/iptables-save')).encode()).hexdigest()
+def stage_relay(spec):
+    guard()
+    assert os.geteuid() == 0
+    config = relay_config(spec['project'])
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(config, flags, 0o444), 'wb') as stream:
+        os.fchmod(stream.fileno(), 0o444)
+        stream.write(_encoded(spec['mapping']))
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def release(spec):
-    ref = guard()
-    assert os.geteuid()==0
-    assert spec['database'] == 'mysql' or (ref == QS_REF and spec['database'] == 'mongo')
-    database_port, database_host = DATABASES[spec['database']]
-    step=_digest(spec['step_sha'])
-    command=spec['command']
-    assert command in ('recover','resolve-notice','verify-resolution')
-    name='native-container-'+step
-    gate=transport_gate_directory(spec['transport_gate'])
-    mapping=spec['mapping']
-    assert len(mapping)==4 and {'9876','10911',database_port} < mapping.keys()
-    assert not ({'3306', '27017'} - {database_port}) & mapping.keys()
-    assert mapping['10911']==RECOVERY_BROKER_IP
-    assert all(port==str(int(port)) and 1<=int(port)<=65535 for port in mapping)
-    assert all(str(ipaddress.IPv4Address(ip))==ip and ip.startswith('172.31.80.') for ip in mapping.values())
-    token=bytes.fromhex(spec['marker'])
-    assert len(token)==32 and sha256(token).hexdigest()==spec['transport_gate']['marker_sha256']
-    assert spec['transport_gate']['hosts']=={
-        database_host:mapping[database_port], RECOVERY_NAMESERVER_HOST:mapping['9876']}
-    deadline=time.monotonic()+25
-    while time.monotonic()<deadline:
-        matches=docker('ps','--no-trunc','-q','--filter','name=^/'+name+'$').splitlines()
-        if matches:
-            cid,=matches
-            _digest(cid)
-            break
-        time.sleep(.08)
-    else:
-        raise RuntimeError('owned coordinated container never started')
-
-    def identity():
-        row=inspect('container',cid)
-        assert row['Id']==cid and row['Name']=='/'+name and row['Image']==spec['image']
-        assert row['Config']['Labels']['native.recovery.step']==step and row['Config']['User']=='3000:3000'
-        host=row['HostConfig']
-        plan={'schema':TRANSPORT_GATE_PLAN,'transport_gate':spec['transport_gate']}
-        entrypoint,*prefix=runtime_command(plan,[command])
-        assert row['Config']['Entrypoint']==[entrypoint] and row['Config']['Cmd'][:len(prefix)]==prefix
-        assert host['ReadonlyRootfs'] and not host['Privileged'] and host['CapDrop']==['ALL'] and not host['PortBindings']
-        assert sorted(host['ExtraHosts'])==transport_hosts(spec['transport_gate'])
-        assert [(m['Source'],m['RW']) for m in row['Mounts'] if m['Destination']==TRANSPORT_GATE_MOUNT]==[(str(gate),False)]
-        net=inspect('network',spec['network'])
-        assert net['Labels'][LABEL]==spec['project'] and net['Internal'] and not net['EnableIPv6']
-        assert net['Options']['com.docker.network.bridge.gateway_mode_ipv4']=='isolated'
-        members=net['Containers']
-        assert set(members)=={cid,spec['relay']}
-        assert members[spec['relay']]['EndpointID']==spec['relay_endpoint']
-        assert members[spec['relay']]['IPv4Address']==RELAY+'/28'
-        endpoint,=row['NetworkSettings']['Networks'].values()
-        assert endpoint['NetworkID']==spec['network'] and members[cid]['EndpointID']==endpoint['EndpointID']
-        assert ipaddress.IPv4Address(endpoint['IPAddress']) in ipaddress.IPv4Network('192.0.2.0/28')
-        state=row['State']
-        assert state['Running'] and type(state['Pid']) is int and state['Pid']>1
-        return state['Pid'],state['StartedAt'],endpoint['EndpointID'],endpoint['IPAddress']
-
-    first=identity()
-    pid=first[0]
-    parent=normalized(cmd('/usr/sbin/iptables-save'))
-    with open(f'/proc/{pid}/ns/net','rb') as namespace:
-        ns=os.fstat(namespace.fileno())
-        assert ns.st_ino!=os.stat('/proc/self/ns/net').st_ino
-        digest=configure(namespace.fileno(),first[3],mapping)
-        again=os.stat(f'/proc/{pid}/ns/net')
-        assert (again.st_dev,again.st_ino)==(ns.st_dev,ns.st_ino) and identity()==first
-        assert parent==normalized(cmd('/usr/sbin/iptables-save'))
-        report=dict(step=step,command=command,container_id=cid,pid=pid,namespace_inode=ns.st_ino,
-                    started_at=first[1],namespace_device=ns.st_dev,
-                    endpoint=first[2],rules_sha256=digest,ports=sorted(map(int,mapping)),root_rules_unchanged=True,
-                    database=spec['database'])
-        publish(gate/'transport.json',_encoded(report))
-        publish(gate/'ready',token)
-    print(json.dumps(report))
+    guard()
+    assert os.geteuid() == 0
+    assert spec['owner'] in DATABASES
+    image = inspect('container', spec['relay'])
+    config = relay_config(spec['project'])
+    net = inspect('network', spec['network'])
+    ingress = net['Containers'][spec['relay']]
+    assert ingress['IPv4Address'] == RELAY + '/28' and ingress['EndpointID'] == spec['relay_endpoint']
+    runtime = relay_snapshot(image)
+    plan = dict(schema=SCHEMA, host=spec['container']['host'], not_before=int(time.time()) - 1,
+                expires_at=int(time.time()) + 30, grpc_port=spec['grpc_port'], owner=spec['owner'],
+                step_plan_sha256=spec['step_sha'], container=spec['container'],
+                routes=[dict(address=peer, port=int(port), relay_port=int(port))
+                        for port, peer in spec['mapping'].items()],
+                relay=dict(container_id=spec['relay'], image_id=image['Image'],
+                           started_at=image['State']['StartedAt'], endpoint_id=ingress['EndpointID'],
+                           ipv4_interface=ingress['IPv4Address'], runtime_sha256=sha256(_encoded(runtime)).hexdigest(),
+                           configuration=dict(source=str(config), destination='/etc/f07-relay.json',
+                                              sha256=sha256(config.read_bytes()).hexdigest())))
+    with tempfile.TemporaryDirectory(prefix='f07-ci-reviewed-') as directory:
+        directory = Path(directory)
+        raw = _encoded(plan)
+        marker = bytes.fromhex(spec['marker'])
+        for name, data in (('plan.json', raw), ('marker', marker)):
+            path = directory / name
+            path.write_bytes(data)
+            path.chmod(0o600)
+        resource = Path(__file__).with_name('native_recovery_transport.py')
+        process = subprocess.run(['/usr/bin/python3','-B', str(resource), '--plan', str(directory / 'plan.json'),
+                                      '--reviewed-sha256', sha256(raw).hexdigest(), '--marker-file',
+                                      str(directory / 'marker'), '--execute'], capture_output=True,
+                                     text=True, timeout=26)
+        if process.returncode:
+            raise RuntimeError('reviewed field transport helper rejected the owned recovery path')
+        proof = json.loads(process.stdout)
+        proof['database'] = DATABASES[spec['owner']][0]
+        print(_encoded(proof).decode())
 
 
 class RoutedRecovery(CoordinatedRecovery):
     container_plan_schema=TRANSPORT_GATE_PLAN
 
-    def __init__(self, root, repo, broker, project, image, proof, run, grpc_port, *, owner='ai.mysql'):
-        ref = guard()
-        assert (ref == AI_REF and owner == 'ai.mysql') or (ref == QS_REF and owner in ('qs.mysql', 'qs.mongo'))
-        include_mongo = ref == QS_REF
-        self.database = owner.split('.')[1]
-        database_port, database_host = DATABASES[self.database]
-        super().__init__(root,repo,broker,project,image,proof,run,mongo=include_mongo)
+    def __init__(self, root, repo, broker, project, image, proof, run, grpc_port, *, owner):
+        guard()
+        self.owner=owner
+        service, database_port, database_host = DATABASES[owner]
+        super().__init__(root,repo,broker,project,image,proof,run,mongo=True)
         self.project=project
+        self.grpc_port=grpc_port
+        self.relay_material=None
         net=inspect('network',self.network)
         addresses={}
         for member in net['Containers']:
             row=inspect('container',member)
             role=row['Config']['Labels']['com.docker.compose.service']
             addresses[role]=net['Containers'][member]['IPv4Address'].split('/')[0]
-        services = {'broker', 'mysql', 'nameserver'} | ({'mongo'} if include_mongo else set())
-        assert set(addresses) == services and addresses['broker'] == RECOVERY_BROKER_IP
-        assert grpc_port not in (9876, 10911, 3306, 27017)
-        self.mapping = {str(grpc_port): addresses['broker'], '9876': addresses['nameserver'],
-                        '10911': addresses['broker'], database_port: addresses[self.database]}
-        self.hosts = {database_host: addresses[self.database], RECOVERY_NAMESERVER_HOST: addresses['nameserver']}
+        assert set(addresses)=={'broker','nameserver','mysql','mongo'} and addresses['broker']==RECOVERY_BROKER_IP
+        assert grpc_port not in (9876,10911,3306,27017)
+        self.mapping={str(grpc_port):addresses['broker'],'9876':addresses['nameserver'],
+                      '10911':addresses['broker'],database_port:addresses[service]}
+        self.hosts={database_host:addresses[service],RECOVERY_NAMESERVER_HOST:addresses['nameserver']}
         backend=self.network
         self.name=project+'-routed'
         self.network=self.relay=None
@@ -253,12 +173,17 @@ class RoutedRecovery(CoordinatedRecovery):
             assert not TRANSPORT_GATE_ROOT.exists()
             cmd('/usr/bin/sudo','-n','mkdir','-m','0755',str(TRANSPORT_GATE_ROOT))
             self.gate_root=True
+            self.relay_material=relay_config(project)
+            cmd('/usr/bin/sudo','-n','--preserve-env='+ENV,'/usr/bin/python3','-B',str(Path(__file__).resolve()),
+                '--stage-relay',text=json.dumps(dict(project=project,mapping=self.mapping)))
             self.network=_digest(docker('network','create','--driver','bridge','--internal','--ipv6=false',
                 '--subnet','192.0.2.0/28','--opt','com.docker.network.bridge.gateway_mode_ipv4=isolated',
                 '--label',LABEL+'='+project,self.name))
             self.relay=_digest(docker('create','--pull','never','--name',self.relay_name,'--label',LABEL+'='+project,
                 '--network',self.network,'--ip',RELAY,'--user','3000:3000','--cap-drop','ALL','--read-only',
-                '--security-opt','no-new-privileges',pinned,'python3','-B','-c',RELAY_CODE,json.dumps(self.mapping)))
+                '--security-opt','no-new-privileges', '--mount',
+                f'type=bind,src={self.relay_material},dst=/etc/f07-relay.json,readonly',
+                pinned,'python3','-B','-c',RELAY_CODE,'/etc/f07-relay.json'))
             docker('network','connect',backend,self.relay)
             docker('start',self.relay)
             for _ in range(20):
@@ -287,8 +212,8 @@ class RoutedRecovery(CoordinatedRecovery):
         name=json.loads(cmd('/usr/bin/sudo','-n','/usr/bin/cat',str(plan)))['step']
         gate,token=self.gates[name]
         container=json.loads(cmd('/usr/bin/sudo','-n','/usr/bin/cat',str(self.root/(name+'-container.json'))))
-        request=dict(step_sha=digest,command=container['command'],image=self.image,transport_gate=gate,marker=token.hex(),
-                     mapping=self.mapping,database=self.database,network=self.network,relay=self.relay,project=self.project,
+        request=dict(step_sha=digest,container=container,grpc_port=self.grpc_port,marker=token.hex(),owner=self.owner,
+                     mapping=self.mapping,network=self.network,relay=self.relay,project=self.project,
                      relay_endpoint=self.network_members[self.relay]['endpoint_id'])
         with ThreadPoolExecutor(max_workers=1) as pool:
             handle=pool.submit(super().start_coordinator,plan,digest,op)
@@ -327,6 +252,8 @@ class RoutedRecovery(CoordinatedRecovery):
                 assert child.name in {'ready','transport.json','.ready.staged','.transport.json.staged'}
                 cmd('/usr/bin/sudo','-n','unlink',str(child))
             cmd('/usr/bin/sudo','-n','rmdir',str(path))
+        if self.relay_material and self.relay_material.exists():
+            cmd('/usr/bin/sudo','-n','unlink',str(self.relay_material))
         if self.gate_root:
             cmd('/usr/bin/sudo','-n','rmdir',str(TRANSPORT_GATE_ROOT))
         self.proof['routed_resources_removed']=True
@@ -341,5 +268,7 @@ class RoutedRecovery(CoordinatedRecovery):
 if __name__=='__main__':
     if sys.argv[1:]==['--release']:
         release(json.load(sys.stdin))
+    elif sys.argv[1:]==['--stage-relay']:
+        stage_relay(json.load(sys.stdin))
     else:
         raise SystemExit(2)
