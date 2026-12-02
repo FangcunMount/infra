@@ -215,7 +215,7 @@ jobs:
           cp tools/rocketmq-native-recovery/image/{Dockerfile,managed-java.sh} "$context/"
           cp scripts/rocketmq/probes/native-recheck/{NativeHalfIdentity.java,NativeHalfManaged.java} "$context/"
           cp components/rocketmq/rocketmq.zip "$context/"
-          cp "$RUNNER_TEMP/routed-native-recovery" "$context/"
+          cp "$RUNNER_TEMP/routed-native-recovery" "$context/native-recovery"
           digest="$(sha256sum "$context/native-recovery" | cut -d' ' -f1)"
           tag="f07-recovery-fixture:$GITHUB_SHA"
           docker build --platform linux/amd64 --network none -t "$tag" \
