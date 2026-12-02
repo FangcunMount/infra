@@ -235,6 +235,7 @@ class CoordinatedRecovery:
             raise RuntimeError('owned Linux recovery launcher rejected or incomplete')
         self.proof.setdefault('coordinated_image_steps', []).append(
             dict(step_plan_sha256=digest, container_id=receipt['container_id'], exit_code=0, uid=3000,
+                 started_at=receipt['started_at'],
                  container_plan_schema=self.container_plan_schema, network_id=self.network,
                  network_member_count=len(self.network_members), network_members_sha256=self.network_members_sha256))
 

@@ -199,6 +199,7 @@ def release(spec):
         assert (again.st_dev,again.st_ino)==(ns.st_dev,ns.st_ino) and identity()==first
         assert parent==normalized(cmd('/usr/sbin/iptables-save'))
         report=dict(step=step,command=command,container_id=cid,pid=pid,namespace_inode=ns.st_ino,
+                    started_at=first[1],namespace_device=ns.st_dev,
                     endpoint=first[2],rules_sha256=digest,ports=sorted(map(int,mapping)),root_rules_unchanged=True)
         publish(gate/'transport.json',_encoded(report))
         publish(gate/'ready',token)
