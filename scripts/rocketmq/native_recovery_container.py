@@ -176,29 +176,41 @@ def arguments(plan, env):
     input_digest(java / 'tools.yml', plan['java']['tools'])
     input_digest(tls / 'server.crt', plan['java']['ca'])
     input_digest(java / 'native-admin.sh', plan['java']['admin_script'])
+    cli, inputs = frozen_native_arguments(plan, directory, step_sha)
+    for name, path, digest in inputs:
+        if name == 'receipt':
+            private_directory(path.parent)
+        input_digest(path, digest)
+    config = _json(private_bytes(material / 'config.json', PRIVATE_FILE_LIMIT))
+    if not isinstance(config, dict) or (config.get('native_admin_script'), config.get('native_admin_script_sha256')) != (
+            ADMIN_SCRIPT, plan['java']['admin_script']):
+        raise BoundaryError('reviewed configuration must select the mounted native admin script')
+    return directory, material, java, step_sha, cli
+
+
+
+def frozen_native_arguments(plan, directory, step_sha):
+    action = plan['command']
     expected = set(INPUTS) if action == 'recover' else set(INPUTS) | {'receipt'}
     if not isinstance(plan['inputs'], dict) or set(plan['inputs']) != expected:
         raise BoundaryError('exact reviewed native inputs required')
-    cli = [action, '--directory', str(directory), '--binding-sha', binding,
-           '--step', step, '--step-plan-sha', step_sha]
+    cli = [action, '--directory', str(directory), '--binding-sha', _digest(plan['binding_sha256']),
+           '--step', _step(plan['step']), '--step-plan-sha', _digest(step_sha)]
+    inputs = []
     for name in sorted(expected):
         item = plan['inputs'][name]
         if name == 'receipt':
             if not isinstance(item, dict) or set(item) != {'attempt', 'sha256'} or (
                     not isinstance(item['attempt'], str) or not re.fullmatch(r'native-attempt-[0-9]+', item['attempt'])):
                 raise BoundaryError('receipt must belong to the exact operation')
-            path = private_directory(directory / item['attempt']) / 'receipt.json'
-            digest = item['sha256']
+            path = directory / item['attempt'] / 'receipt.json'
+            digest = _digest(item['sha256'])
         else:
-            path = material / (name + '.json')
-            digest = item
-        input_digest(path, digest)
+            path = directory.parent / 'inputs' / (name + '.json')
+            digest = _digest(item)
         cli += ['--' + name, str(path), '--' + name + '-sha', digest]
-    config = _json(private_bytes(material / 'config.json', PRIVATE_FILE_LIMIT))
-    if not isinstance(config, dict) or (config.get('native_admin_script'), config.get('native_admin_script_sha256')) != (
-            ADMIN_SCRIPT, plan['java']['admin_script']):
-        raise BoundaryError('reviewed configuration must select the mounted native admin script')
-    return directory, material, java, step_sha, cli
+        inputs.append((name, path, digest))
+    return cli, inputs
 
 
 def bind_mounts(directory, material, java, protected):
@@ -256,7 +268,7 @@ def require_reviewed_network(plan):
                 raise BoundaryError('reviewed network member endpoint differs')
 
 
-def require_issued(fd, plan, directory, step_sha):
+def require_issued(fd, plan, directory, step_sha, *, read=_read):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -264,9 +276,9 @@ def require_issued(fd, plan, directory, step_sha):
     else:
         fcntl.flock(fd, fcntl.LOCK_UN)
         raise BoundaryError('coordinator lock is not held')
-    step_bytes = _read(fd, 'reviewed-step-' + step_sha + '.json')
+    step_bytes = read(fd, 'reviewed-step-' + step_sha + '.json')
     step = _json(step_bytes)
-    state = _json(_read(fd, 'state.json'))
+    state = _json(read(fd, 'state.json'))
     binding = plan['binding_sha256']
     if (hashlib.sha256(step_bytes).hexdigest() != step_sha or
             (step['directory'], step['binding_sha256'], step['host'], step['step']) != (
@@ -281,7 +293,7 @@ def require_issued(fd, plan, directory, step_sha):
     if step['kind'] == 'forward-repair':
         names.append('repair-approval-' + step_sha + '.json')
     for name in names:
-        _read(fd, name)
+        read(fd, name)
     return tuple(directory / name for name in names)
 
 
