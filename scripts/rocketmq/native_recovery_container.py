@@ -31,6 +31,7 @@ TRANSPORT_GATE_PLAN = 'm3-native-recovery-container/v4'
 MEMBER_PLANS = (REVIEWED_MEMBERS_PLAN, TRANSPORT_GATE_PLAN)
 ISOLATED_PLANS = (ISOLATED_BRIDGE_PLAN, *MEMBER_PLANS)
 IPV4_GATEWAY_MODE = 'com.docker.network.bridge.gateway_mode_ipv4'
+DNS_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 TRANSPORT_GATE_ROOT = Path('/run/fangcun-native-recovery')
 TRANSPORT_GATE_MOUNT = '/run/native-recovery-transport'
 TRANSPORT_GATE_SECONDS = 6
@@ -85,11 +86,12 @@ def require_member_plan(members):
 
 
 def transport_gate_directory(gate):
-    if not isinstance(gate, dict) or set(gate) != {'id', 'marker_sha256'}:
+    if not isinstance(gate, dict) or set(gate) != {'id', 'marker_sha256', 'hosts'}:
         raise BoundaryError('exact reviewed transport gate required')
     if not isinstance(gate['id'], str) or not re.fullmatch('[a-f0-9]{32}', gate['id']):
         raise BoundaryError('exact reviewed transport gate ID required')
     _digest(gate['marker_sha256'])
+    transport_hosts(gate)
     path = TRANSPORT_GATE_ROOT / gate['id']
     for directory in (TRANSPORT_GATE_ROOT, path):
         try:
@@ -102,6 +104,25 @@ def transport_gate_directory(gate):
     if any(path.iterdir()):
         raise BoundaryError('transport gate must be empty before container start')
     return path
+
+
+def transport_hosts(gate):
+    hosts = gate['hosts']
+    if not isinstance(hosts, dict) or len(hosts) != 2:
+        raise BoundaryError('reviewed MySQL and MongoDB hosts required')
+    formatted = []
+    for name, address in hosts.items():
+        if (not isinstance(name, str) or len(name) > 253 or not any('a' <= c <= 'z' for c in name)
+                or not all(DNS_LABEL.fullmatch(label) for label in name.split('.'))):
+            raise BoundaryError('canonical reviewed transport hostname required')
+        try:
+            peer = ipaddress.IPv4Address(address)
+        except ipaddress.AddressValueError as error:
+            raise BoundaryError('canonical reviewed transport address required') from error
+        if str(peer) != address or peer.is_unspecified or peer.is_loopback or peer.is_multicast or peer.is_link_local:
+            raise BoundaryError('canonical reviewed transport address required')
+        formatted.append(f'{name}:{peer}')
+    return sorted(formatted)
 
 
 def arguments(plan, env):
@@ -195,12 +216,14 @@ def runtime_command(plan, cli):
 
 def create_args(plan, name, cli, mounts):
     entrypoint, *cmd = runtime_command(plan, cli)
+    hosts = transport_hosts(plan['transport_gate']) if plan['schema'] == TRANSPORT_GATE_PLAN else ()
     return ['create', '--name', name, '--pull', 'never', '--platform', 'linux/amd64',
             '--label', 'native.recovery.step=' + name.removeprefix('native-container-'),
             '--hostname', plan['host'], '--network', plan['network_id'],
             '--read-only', '--user', '3000:3000', '--restart', 'no',
             '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
             '--pids-limit', '64', '--memory', '384m', '--cpus', '1',
+            *[arg for host in hosts for arg in ('--add-host', host)],
             *[arg for source, destination, writable in mounts for arg in (
                 '--mount', f'type=bind,src={source},dst={destination}' + ('' if writable else ',readonly'))],
             '--entrypoint', entrypoint, plan['image_id'], *cmd]
@@ -302,6 +325,8 @@ def require_created(cid, name, plan, mounts, cli):
         entrypoint, *cmd = runtime_command(plan, cli)
         if (config.get('Entrypoint'), config.get('Cmd')) != ([entrypoint], cmd):
             raise BoundaryError('created recovery transport entrypoint differs')
+        if sorted(host.get('ExtraHosts') or []) != transport_hosts(plan['transport_gate']):
+            raise BoundaryError('created recovery transport hosts differ')
 
 
 def terminal_observation(fd, previous_name):

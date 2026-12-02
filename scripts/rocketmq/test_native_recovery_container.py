@@ -163,7 +163,8 @@ class NativeRecoveryContainerTest(unittest.TestCase):
         plan, network, _ = self.member_fixture()
         marker = b'fixture reviewed network ready\n'
         plan = plan | {'schema': runner.TRANSPORT_GATE_PLAN, 'transport_gate': {
-            'id': '6' * 32, 'marker_sha256': hashlib.sha256(marker).hexdigest()}}
+            'id': '6' * 32, 'marker_sha256': hashlib.sha256(marker).hexdigest(),
+            'hosts': {'mysql.original.test': '203.0.113.20', 'mongo': '203.0.113.30'}}}
         return plan, network, marker
 
     def test_v4_requires_reviewed_gate_and_refuses_reuse_or_symlinks(self):
@@ -209,11 +210,18 @@ class NativeRecoveryContainerTest(unittest.TestCase):
         program, *argv = runner.runtime_command(plan, cli)
         self.assertEqual(cmd[cmd.index('--entrypoint') + 1:], [program, plan['image_id'], *argv])
         self.assertIn(f'type=bind,src={path},dst={runner.TRANSPORT_GATE_MOUNT},readonly', cmd)
+        hosts = runner.transport_hosts(plan['transport_gate'])
+        self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--add-host'], hosts)
         created = self.created(self.step_sha, self.cid)
         created['Config'].update(Entrypoint=[program], Cmd=argv)
+        created['HostConfig']['ExtraHosts'] = hosts
         created['Mounts'].append(dict(Type='bind', Source=str(path), Destination=runner.TRANSPORT_GATE_MOUNT, RW=False))
         with patch.object(runner, 'docker', return_value=json.dumps([created])):
             runner.require_created(self.cid, name, plan, mounts, cli)
+        with patch.object(runner, 'docker', return_value=json.dumps([created | {
+                'HostConfig': created['HostConfig'] | {'ExtraHosts': hosts[:1]}}])):
+            with self.assertRaisesRegex(BoundaryError, 'transport hosts differ'):
+                runner.require_created(self.cid, name, plan, mounts, cli)
         created['Config']['Cmd'] = argv[2:]
         with patch.object(runner, 'docker', return_value=json.dumps([created])):
             with self.assertRaisesRegex(BoundaryError, 'entrypoint differs'):
@@ -225,6 +233,7 @@ class NativeRecoveryContainerTest(unittest.TestCase):
         command, *argv = runner.runtime_command(plan, ['recover'])
         created = self.created(self.step_sha, self.cid)
         created['Config'].update(Entrypoint=[command], Cmd=argv)
+        created['HostConfig']['ExtraHosts'] = runner.transport_hosts(plan['transport_gate'])
         created['Mounts'].append(dict(Type='bind', Source=str(path), Destination=runner.TRANSPORT_GATE_MOUNT, RW=False))
         replies = [self.cid, json.dumps([created]), json.dumps([network])]
         with patch.object(runner, 'transport_gate_directory',
@@ -237,6 +246,16 @@ class NativeRecoveryContainerTest(unittest.TestCase):
         self.assertTrue((self.operation / (name + '-issued.json')).is_file())
         self.assertEqual(json.loads((self.operation / (name + '-created.json')).read_text()), {'container_id': self.cid})
         self.assertFalse((self.operation / (name + '-exit.json')).exists())
+
+    def test_v4_rejects_invalid_or_noncanonical_addresses_and_names(self):
+        plan, _, _ = self.transport_fixture()
+        for invalid in ({}, {'mongo': '127.0.0.1', 'mysql': '203.0.113.20'},
+                        {'mongo': '203.0.113.030', 'mysql': '203.0.113.20'},
+                        {'mysql': '::1', 'mongo': '203.0.113.30'},
+                        {'bad,option': '203.0.113.20', 'mongo': '203.0.113.30'},
+                        {'192.0.2.1': '203.0.113.20', 'mongo': '203.0.113.30'}):
+            with self.subTest(hosts=invalid), self.assertRaises(BoundaryError):
+                runner.transport_hosts(plan['transport_gate'] | {'hosts': invalid})
 
     def test_v4_shell_releases_only_a_late_exact_marker(self):
         plan, _, payload = self.transport_fixture()
