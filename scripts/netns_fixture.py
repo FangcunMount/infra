@@ -227,7 +227,11 @@ def main():
     docker("tag", PYTHON, image)
 
     def inner(*args, timeout=14):
-        return docker("exec", "-e", "DOCKER_HOST=unix://" + SOCKET, name, "docker", *args, timeout=timeout)
+        try:
+            return docker("exec", "-e", "DOCKER_HOST=unix://" + SOCKET, name, "docker", *args, timeout=timeout)
+        except subprocess.CalledProcessError as error:
+            message = (error.stderr or "").strip()
+            raise RuntimeError(f"fixture Docker {args[0]} failed ({error.returncode}): {message[-2500:]}") from None
 
     created = False
     socket_volume = name + "-sock"
@@ -248,7 +252,7 @@ def main():
             try:
                 version = json.loads(inner("version", "--format", "{{json .Server}}"))
                 break
-            except subprocess.CalledProcessError:
+            except RuntimeError:
                 time.sleep(1)
         else:
             details = docker("logs", "--tail", "24", name)
