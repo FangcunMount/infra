@@ -289,6 +289,7 @@ def publish(fd, name, data):
     staged = '.' + name + '.staged'
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     with os.fdopen(os.open(staged, flags, 0o444, dir_fd=fd), 'wb') as stream:
+        os.fchmod(stream.fileno(), 0o444)
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
