@@ -76,7 +76,11 @@ def inputs(plan):
 
     relay = plan['relay']
     require(set(relay) == {'container_id', 'image_id', 'started_at', 'endpoint_id', 'ipv4_interface',
-                           'configuration', 'runtime_sha256'}, 'exact reviewed relay required')
+                           'configuration', 'runtime_sha256', 'user'}, 'exact reviewed relay required')
+    user = relay['user']
+    require(isinstance(user, str) and re.fullmatch(r'[1-9][0-9]{0,9}:[1-9][0-9]{0,9}', user)
+            and all(int(identity) < 2**32 - 1 for identity in user.split(':')),
+            'reviewed non-root relay UID and GID required')
     _digest(relay['container_id'])
     image_id(relay['image_id'])
     _digest(relay['runtime_sha256'])
@@ -193,7 +197,7 @@ def check_relay(relay):
     config, host, state = row['Config'], row['HostConfig'], row['State']
     require(row['Id'] == relay['container_id'] and row['Image'] == relay['image_id']
             and state['Running'] and state['StartedAt'] == relay['started_at'], 'reviewed relay identity differs')
-    require(config['User'] == '3000:3000' and host['ReadonlyRootfs'] and not host['Privileged']
+    require(config['User'] == relay['user'] and host['ReadonlyRootfs'] and not host['Privileged']
             and not host['CapAdd'] and host['CapDrop'] == ['ALL'] and not host['PortBindings'],
             'reviewed relay sandbox differs')
     require(sha256(_encoded(relay_snapshot(row))).hexdigest() == relay['runtime_sha256'], 'reviewed relay runtime differs')
@@ -363,7 +367,8 @@ def execute(plan, token, plan_sha):
                 report = dict(step=step, command=c['command'], container_id=cid, pid=pid,
                               namespace_inode=ns.st_ino, namespace_device=ns.st_dev, started_at=started,
                               endpoint=endpoint, rules_sha256=installed, transport_plan_sha256=plan_sha,
-                              ports=sorted({port for _, port in routes}), root_rules_unchanged=True)
+                              ports=sorted({port for _, port in routes}), relay_user=plan['relay']['user'],
+                              root_rules_unchanged=True)
                 publish(gate_fd, 'transport.json', _encoded(report))
                 publish(gate_fd, 'ready', token)
                 return report
