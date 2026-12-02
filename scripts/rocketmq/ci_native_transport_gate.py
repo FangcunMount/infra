@@ -11,7 +11,7 @@ from native_recovery_container import (
     NATIVE, TRANSPORT_GATE_MOUNT, TRANSPORT_GATE_PLAN, TRANSPORT_GATE_ROOT, create_args,
 )
 
-PUBLIC_BASE = 'docker.io/library/python@sha256:a61cbd76a882645de7f91423329fe43a67eed60d7da24f9e5331414bb3618b20'
+PUBLIC_BASE = 'docker.io/library/eclipse-temurin:17-jre-jammy@sha256:b3054a20e1a851574cdb1692dd0db5310c647e62214a2a7abecbec1b9e3ae8f1'
 
 
 def run(*args, timeout=15, check=True):
