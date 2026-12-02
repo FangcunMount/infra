@@ -49,6 +49,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   original-worker-state:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/f07-b02-ai-original-routed-20261202' && inputs.coordinated_image == true
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.observed_check_budget == true && 45 || 30 }}
     strategy:
@@ -146,6 +147,7 @@ jobs:
           QS_AI_NATIVE_ORIGIN: ${{ inputs.native_origin == true && 'true' || 'false' }}
           QS_AI_EXECUTION_IMAGE: ${{ inputs.execution_image == true && 'true' || 'false' }}
           QS_AI_COORDINATED_IMAGE: ${{ inputs.coordinated_image == true && 'true' || 'false' }}
+          QS_AI_ROUTED_IMAGE: 'true'
           QS_AI_MANAGED_ORIGINAL: ${{ inputs.managed_original == true && 'true' || 'false' }}
           QS_AI_ACCEPTANCE_KIND: ${{ inputs.native_limit == true && 'native_limit' || inputs.protection == true && 'protection' || 'state' }}
           QS_AI_OBSERVED_CHECK_BUDGET: ${{ inputs.observed_check_budget == true && 'true' || 'false' }}
@@ -174,16 +176,31 @@ jobs:
                 and .native_admin_check_budget == {"interval_ms":30000,"max_checks":15})' rocketmq-ai-state.json
           fi
           if [[ "$QS_AI_COORDINATED_IMAGE" == true ]]; then
-            jq -e '.proof.coordinated_host_loopback ==
+            schema=m3-native-recovery-container/v3
+            members=3
+            if [[ "$QS_AI_ROUTED_IMAGE" == true ]]; then
+              schema=m3-native-recovery-container/v4
+              members=1
+            fi
+            jq -e --arg schema "$schema" --argjson members "$members" '.proof.coordinated_host_loopback ==
               {"broker_verified_tls_h2":true,"advertised_broker_verified_tls_h2":true,"mysql_protocol_greeting":true}
               and .proof.coordinated_host_alias_removed and .proof.coordinated_project_networks_removed and (.proof.ai_state_host.original_native |
               .original_fault_broker_networks_disconnected == 2 and (.coordinated_image_steps | length) == 3 and
-              all(.coordinated_image_steps[]; .container_plan_schema == "m3-native-recovery-container/v3" and
+              all(.coordinated_image_steps[]; .container_plan_schema == $schema and
                 .exit_code == 0 and .uid == 3000 and (.network_id | test("^[0-9a-f]{64}$")) and
-                .network_member_count == 3 and (.network_members_sha256 | test("^[0-9a-f]{64}$"))) and
+                .network_member_count == $members and (.network_members_sha256 | test("^[0-9a-f]{64}$"))) and
               ([.coordinated_image_steps[].network_members_sha256] | unique | length) == 1 and
               ([.coordinated_image_steps[].network_id] | unique | length) == 1 and .coordinated_image_cleanup and
               .ai_reopen.broker_ack and .ai_reopen.no_new_half)' rocketmq-ai-state.json
+          fi
+          if [[ "$QS_AI_ROUTED_IMAGE" == true ]]; then
+            jq -e '.proof.ai_state_host.original_native as $p |
+              $p.routed_resources_removed and
+              ([$p.routed_transport_steps[].command] == ["recover","resolve-notice","verify-resolution"]) and
+              ([$p.routed_transport_steps[].container_id] == [$p.coordinated_image_steps[].container_id]) and
+              ([$p.routed_transport_steps[].namespace_inode] | unique | length) == 3 and
+              all($p.routed_transport_steps[]; .root_rules_unchanged and (.ports | length) == 4 and
+                (.rules_sha256 | test("^[0-9a-f]{64}$")))' rocketmq-ai-state.json
           fi
       - name: Seal the exact exercised execution image
         if: inputs.execution_image == true

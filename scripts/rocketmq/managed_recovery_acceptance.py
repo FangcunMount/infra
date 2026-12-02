@@ -148,7 +148,11 @@ def accept(*,repo,binary,broker,project,directory,manifest,route,account,grpc_po
             require(image is not None, 'owned execution image required for Linux coordinator')
             from ci_coordinated_recovery import CoordinatedRecovery
             temporary = tempfile.TemporaryDirectory(prefix='f07-coordinated-image-', dir='/tmp')
-            coordinated = CoordinatedRecovery(Path(temporary.name), repo, broker, project, image, proof, run)
+            if os.environ.get('QS_AI_ROUTED_IMAGE') == 'true':
+                from ci_routed_ai_recovery import RoutedRecovery
+                coordinated = RoutedRecovery(Path(temporary.name), repo, broker, project, image, proof, run, grpc_port)
+            else:
+                coordinated = CoordinatedRecovery(Path(temporary.name), repo, broker, project, image, proof, run)
         return _accept(repo=repo,binary=binary,broker=broker,project=project,directory=directory,manifest=manifest,route=route,account=account,
             grpc_port=grpc_port,mysql_port=mysql_port,password=password,ca=ca,java=java,identity=identity,index_path=index_path,index=index,
             sql=sql,run=run,consumer=consumer,passed=passed,proof=proof,proxy=proxy,original=original,terminal=terminal,image=image,
@@ -224,7 +228,7 @@ def _accept(*,repo,binary,broker,project,directory,manifest,route,account,grpc_p
         from ci_coordinated_recovery import (RECOVERY_BROKER_HOST, RECOVERY_BROKER_IP,
                                              RECOVERY_MYSQL_HOST, RECOVERY_NAMESERVER_HOST)
         database_endpoint = f'{RECOVERY_MYSQL_HOST}:3306'
-        broker_host = RECOVERY_BROKER_HOST
+        broker_host = RECOVERY_BROKER_IP if os.environ.get('QS_AI_ROUTED_IMAGE') == 'true' else RECOVERY_BROKER_HOST
         nameserver = f'{RECOVERY_NAMESERVER_HOST}:9876'
         native_broker = f'{RECOVERY_BROKER_IP}:10911'
     config=dict(schema='m3-native-recovery-config/v1',owner=source['owner'],store_id=source['store_id'],writer_epoch=source['writer_epoch'],

@@ -131,6 +131,8 @@ def add_recovery_bridge(spec):
 
 
 class CoordinatedRecovery:
+    container_plan_schema = REVIEWED_MEMBERS_PLAN
+
     def __init__(self, root, repo, broker, project, image, proof, run):
         ci_guard(os.environ)
         self.root, self.image, self.proof, self.run = root, image, proof, run
@@ -198,10 +200,11 @@ class CoordinatedRecovery:
             receipt = Path(values['--receipt'])
             assert receipt.parent.parent == op and receipt.name == 'receipt.json'
             hashes['receipt'] = {'attempt': receipt.parent.name, 'sha256': values['--receipt-sha']}
-        plan = dict(schema=REVIEWED_MEMBERS_PLAN, command=arguments[0], directory=str(op),
+        plan = dict(schema=self.container_plan_schema, command=arguments[0], directory=str(op),
                     host=host, image_id=self.image, source_sha=self.source, network_id=self.network,
                     network_name=self.name, network_members=self.network_members,
                     binding_sha256=binding, step=step, inputs=hashes, java=self.java)
+        plan.update(self.extra_container_plan(step))
         path = self.root / (step + '-container.json')
         raw = _encoded(plan)
         path.write_bytes(raw)
@@ -209,12 +212,18 @@ class CoordinatedRecovery:
         return shlex.join(['/usr/bin/python3', str(self.code / 'native_recovery_container.py'),
                            '--plan', str(path), '--reviewed-sha256', hashlib.sha256(raw).hexdigest(), '--execute'])
 
+    def extra_container_plan(self, step):
+        return {}
+
+    def start_coordinator(self, plan, digest, op):
+        return self.run([*self.uid_command, str(self.code / 'cutover_step.py'), '--plan', str(plan),
+                         '--reviewed-sha256', digest, '--execute'], required=False, timeout=250)
+
     def execute(self, plan, digest, op):
         ownership = ['/usr/bin/sudo', '-n', '/usr/bin/chown', '-R']
         self.run([*ownership, '3000:3000', str(self.root)])
         try:
-            result = self.run([*self.uid_command, str(self.code / 'cutover_step.py'), '--plan', str(plan),
-                               '--reviewed-sha256', digest, '--execute'], required=False, timeout=250)
+            result = self.start_coordinator(plan, digest, op)
         finally:
             self.run([*ownership, f'{os.getuid()}:{os.getgid()}', str(self.root)])
         exit_path = op / ('native-container-' + digest + '-exit.json')
@@ -226,7 +235,7 @@ class CoordinatedRecovery:
             raise RuntimeError('owned Linux recovery launcher rejected or incomplete')
         self.proof.setdefault('coordinated_image_steps', []).append(
             dict(step_plan_sha256=digest, container_id=receipt['container_id'], exit_code=0, uid=3000,
-                 container_plan_schema=REVIEWED_MEMBERS_PLAN, network_id=self.network,
+                 container_plan_schema=self.container_plan_schema, network_id=self.network,
                  network_member_count=len(self.network_members), network_members_sha256=self.network_members_sha256))
 
     def cleanup(self):
