@@ -19,9 +19,10 @@ from native_recovery_transport import SCHEMA, relay_snapshot
 from start_boundary import _digest, _encoded
 
 ENV = 'GITHUB_ACTIONS,GITHUB_REPOSITORY,GITHUB_REF,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_ARCH'
-REF = 'refs/heads/codex/f07-b02-field-transport-ci-20261202'
+REF = 'refs/heads/codex/f07-b02-relay-user-ai-ci-20261202'
 LABEL = 'codex.f07.routed-project'
 RELAY = '192.0.2.3'
+RELAY_USER = '101:101'
 PEERS = 'docker.io/library/python@sha256:a61cbd76a882645de7f91423329fe43a67eed60d7da24f9e5331414bb3618b20'
 RELAY_CODE = """
 from socketserver import BaseRequestHandler, ThreadingTCPServer
@@ -110,7 +111,7 @@ def release(spec):
                 step_plan_sha256=spec['step_sha'], container=spec['container'],
                 routes=[dict(address=peer, port=int(port), relay_port=int(port))
                         for port, peer in spec['mapping'].items()],
-                relay=dict(container_id=spec['relay'], image_id=image['Image'],
+                relay=dict(container_id=spec['relay'], image_id=image['Image'], user=RELAY_USER,
                            started_at=image['State']['StartedAt'], endpoint_id=ingress['EndpointID'],
                            ipv4_interface=ingress['IPv4Address'], runtime_sha256=sha256(_encoded(runtime)).hexdigest(),
                            configuration=dict(source=str(config), destination='/etc/f07-relay.json',
@@ -172,7 +173,7 @@ class RoutedRecovery(CoordinatedRecovery):
                 '--subnet','192.0.2.0/28','--opt','com.docker.network.bridge.gateway_mode_ipv4=isolated',
                 '--label',LABEL+'='+project,self.name))
             self.relay=_digest(docker('create','--pull','never','--name',self.relay_name,'--label',LABEL+'='+project,
-                '--network',self.network,'--ip',RELAY,'--user','3000:3000','--cap-drop','ALL','--read-only',
+                '--network',self.network,'--ip',RELAY,'--user',RELAY_USER,'--cap-drop','ALL','--read-only',
                 '--security-opt','no-new-privileges', '--mount',
                 f'type=bind,src={self.relay_material},dst=/etc/f07-relay.json,readonly',
                 pinned,'python3','-B','-c',RELAY_CODE,'/etc/f07-relay.json'))

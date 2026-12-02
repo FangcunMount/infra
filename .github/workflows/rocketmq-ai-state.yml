@@ -49,7 +49,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   original-worker-state:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/f07-b02-field-transport-ci-20261202' && inputs.coordinated_image == true
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/f07-b02-relay-user-ai-ci-20261202' && inputs.coordinated_image == true
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.observed_check_budget == true && 45 || 30 }}
     strategy:
@@ -200,7 +200,7 @@ jobs:
               ([$p.routed_transport_steps[].container_id] == [$p.coordinated_image_steps[].container_id]) and
               ([$p.routed_transport_steps[].started_at] == [$p.coordinated_image_steps[].started_at]) and
               ([$p.routed_transport_steps[].container_id] | unique | length) == 3 and
-              all($p.routed_transport_steps[]; (.transport_plan_sha256|test("^[0-9a-f]{64}$")) and .root_rules_unchanged and (.ports | length) == 4 and
+              all($p.routed_transport_steps[]; (.transport_plan_sha256|test("^[0-9a-f]{64}$")) and .relay_user == "101:101" and .root_rules_unchanged and (.ports | length) == 4 and
                 .pid > 1 and .namespace_inode > 0 and
                 (.rules_sha256 | test("^[0-9a-f]{64}$")))' rocketmq-ai-state.json
           fi
