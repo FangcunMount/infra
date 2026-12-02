@@ -275,6 +275,14 @@ class RoutedRecovery(CoordinatedRecovery):
         with ThreadPoolExecutor(max_workers=1) as pool:
             handle=pool.submit(super().start_coordinator,plan,digest,op)
             try:
+                name_filter='name=^/native-container-'+digest+'$'
+                deadline=time.monotonic()+25
+                while not docker('ps','--no-trunc','-q','--filter',name_filter):
+                    if handle.done():
+                        return handle.result()
+                    if time.monotonic()>=deadline:
+                        raise RuntimeError('coordinator did not start the owned routed container')
+                    time.sleep(.08)
                 raw=cmd('/usr/bin/sudo','-n','--preserve-env='+ENV,'/usr/bin/python3','-B',str(Path(__file__).resolve()),
                         '--release',text=json.dumps(request),timeout=33)
                 result=json.loads(raw)
