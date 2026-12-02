@@ -115,7 +115,8 @@ CLIENT_CODE = r'''
 from hashlib import sha256
 import ipaddress,json,os,socket,ssl,struct,sys
 assert os.geteuid()==os.getegid()==3000
-status=dict(line.rstrip().split(':	',1) for line in open('/proc/self/status') if ':	' in line)
+status={key: value.strip() for line in open('/proc/self/status')
+        if ':' in line for key, value in [line.split(':',1)]}
 assert int(status['CapEff'],16)==0 and status['NoNewPrivs']=='1'
 assert all(line.split()[1]!='00000000' for line in open('/proc/net/route').readlines()[1:])
 def denied(address, port):
