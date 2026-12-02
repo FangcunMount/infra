@@ -1,0 +1,29 @@
+name: F07 B02 namespace transport fixture
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  transport:
+    if: github.ref == 'refs/heads/codex/f07-b02-netns-20261202'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify five transport paths in an isolated nested Linux daemon
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -B scripts/netns_fixture.py > result.json 2> fixture.stderr
+          cat result.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: f07-b02-netns-${{ github.sha }}
+          path: |
+            result.json
+            fixture.stderr
+          if-no-files-found: error
+          retention-days: 14
