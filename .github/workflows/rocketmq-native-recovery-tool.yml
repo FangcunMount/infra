@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   fixed-release-pure-contracts:
-    if: github.ref_name != 'codex/f07-b02-relay-user-image-ci-20261202'
+    if: github.ref_name != 'codex/f07-b02-relay-user-image-ci-20261202' && github.ref_name != 'codex/f07-b02-relay-user-archive-ci-20261202'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -165,4 +165,29 @@ jobs:
           path: ${{ runner.temp }}/recovery-field-review/
           if-no-files-found: error
           compression-level: 0
+          retention-days: 14
+
+  verify-reviewed-archives:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/f07-b02-relay-user-archive-ci-20261202'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Read the immutable isolated and field artifacts and compare their byte proofs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -B scripts/rocketmq/f07-verify-reviewed-archives.py > verified-archives.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: f07-verified-archives-${{ github.sha }}
+          path: verified-archives.json
+          if-no-files-found: error
           retention-days: 14
