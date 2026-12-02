@@ -9,6 +9,7 @@ permissions:
   contents: read
 jobs:
   fixed-release-pure-contracts:
+    if: github.ref_name != 'codex/f07-b02-field-image-ci-20261202'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -82,4 +83,86 @@ jobs:
             tools/rocketmq-native-recovery/contracts-summary.json
             tools/rocketmq-native-recovery/contracts.jsonl
           if-no-files-found: error
+          retention-days: 14
+
+  field-image-build:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/f07-b02-field-image-ci-20261202'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PRODUCT_SHA: 0b0733849d5ac73a0dd1e8c5d825a6f3c3223ad2
+      GOWORK: off
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    defaults:
+      run:
+        working-directory: product
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.12'
+          cache-dependency-path: product/tools/rocketmq-native-recovery/go.sum
+      - name: Build from exact reviewed source and fixed Java/SDK inputs
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test -z "$(git status --porcelain)"
+          rc="$RUNNER_TEMP/recovery-field-context"
+          out="$RUNNER_TEMP/recovery-field-review"
+          mkdir "$rc" "$out"
+          (
+            cd tools/rocketmq-native-recovery
+            go mod verify
+            go list -m -json github.com/FangcunMount/reliable-messaging > "$out/sdk-module.json"
+            jq -e '.Version=="v0.6.1" and .Replace==null and
+                .Sum=="h1:mHj1tReMGHu979OuC/XhFAk13dxsgqTDygZs2WdqVwY=" and
+                .GoModSum=="h1:GPiWG8ZsX4pvIZ6QyvLnBVO5iCqNhvsnKwFcg0ftC7I="' "$out/sdk-module.json"
+            CGO_ENABLED=0 go build -trimpath -buildvcs=true -ldflags "-X main.sourceSHA=$PRODUCT_SHA" \
+              -o "$rc/native-recovery" ./cmd/native-recovery
+          )
+          bash scripts/rocketmq/fetch-release.sh
+          cp tools/rocketmq-native-recovery/image/{Dockerfile,managed-java.sh} "$rc/"
+          cp scripts/rocketmq/probes/native-recheck/{NativeHalfIdentity.java,NativeHalfManaged.java} "$rc/"
+          cp components/rocketmq/rocketmq.zip "$rc/"
+          digest="$(sha256sum "$rc/native-recovery" | cut -d ' ' -f1)"
+          tag="f07-field-qualification:$PRODUCT_SHA"
+          docker build --platform linux/amd64 --network none -t "$tag" --build-arg SOURCE_SHA="$PRODUCT_SHA" \
+            --build-arg CLI_SHA256="$digest" "$rc"
+          docker image inspect "$tag" --format '{{.Id}}' > "$out/image.id"
+          image="$(cat "$out/image.id")"
+          docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 64 --memory 384m --cpus 1 --user 3000:3000 "$image" version > "$out/version.json"
+          jq -e --arg source "$PRODUCT_SHA" --arg bin "$digest" '.source_sha==$source and .binary_sha256==$bin and
+            .sdk_version=="v0.6.1" and .effectful_commands' "$out/version.json"
+          python3 -B scripts/rocketmq/ci-native-recovery-container.py --image "$image" --source "$PRODUCT_SHA" \
+            > "$out/coordinator.json"
+          jq -e '.linux_coordinator and .failed_before_native_effect and .owned_fixture_cleaned' "$out/coordinator.json"
+      - name: Seal exact image and launch source for independent review
+        run: |
+          set -euo pipefail
+          umask 077
+          out="$RUNNER_TEMP/recovery-field-review"
+          image="$(cat "$out/image.id")"
+          docker image save --output "$out/field-recovery-image.tar" "$image"
+          python3 tools/rocketmq-native-recovery/image/verify-archive.py "$out/field-recovery-image.tar" \
+            --source "$PRODUCT_SHA" --image "$image" > "$out/image-manifest.json"
+          cp scripts/rocketmq/{cutover_step,native_recovery_container,native_recovery_transport,start_boundary}.py "$out/"
+          gzip -1 "$out/field-recovery-image.tar"
+          (
+            cd "$out"
+            sha256sum coordinator.json cutover_step.py field-recovery-image.tar.gz image-manifest.json image.id \
+              native_recovery_container.py native_recovery_transport.py sdk-module.json start_boundary.py version.json > SHA256SUMS
+          )
+      - uses: actions/upload-artifact@v7
+        with:
+          name: f07-field-qualification-image-${{ env.PRODUCT_SHA }}
+          path: ${{ runner.temp }}/recovery-field-review/
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 14
