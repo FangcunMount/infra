@@ -21,8 +21,9 @@ RELAY = "192.0.2.3"
 BACKEND = "198.51.100.3"
 PORTS = (8081, 9876, 10911, 3306, 27017)
 ORIGINAL = dict.fromkeys((8081, 9876, 10911), ORIGINAL_MQ) | {3306: ORIGINAL_SQL, 27017: ORIGINAL_MONGO}
-LIMITS = ("--read-only", "--user", "3000:3000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-          "--pids-limit", "64", "--memory", "128m", "--cpus", "1")
+# The nested daemon does not delegate resource-controller cgroups. The
+# transport test uses the same restrictions as the previous nested fixture.
+LIMITS = ("--read-only", "--user", "3000:3000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges")
 MODE = "com.docker.network.bridge.gateway_mode_ipv4"
 
 BACKEND_CODE = r'''
@@ -354,7 +355,7 @@ def main():
         report = dict(commit=os.environ["GITHUB_SHA"], docker_version=version["Version"], outer_no_network=True,
                       parent_rules_and_route_equal=True, sibling_rules_equal=True, before=before,
                       candidate=positive, sibling=neg, original_to_relay_connection_counts=nat_packets,
-                      temporary_inner_resources_removed=True, synthetic_only=True)
+                      temporary_inner_resources_removed=True, synthetic_only=True, cgroup_controller_limits_tested=False)
     finally:
         if created:
             assert get_one(docker("inspect", name))["Config"]["Labels"][label] == name
