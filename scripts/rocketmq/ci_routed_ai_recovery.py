@@ -11,7 +11,10 @@ import subprocess
 import sys
 import time
 
-from ci_coordinated_recovery import CoordinatedRecovery, RECOVERY_BROKER_IP, RECOVERY_MYSQL_HOST, RECOVERY_NAMESERVER_HOST
+from ci_coordinated_recovery import (
+    CoordinatedRecovery, RECOVERY_BROKER_IP, RECOVERY_MONGO_HOST,
+    RECOVERY_MYSQL_HOST, RECOVERY_NAMESERVER_HOST,
+)
 from final_image_candidate import ci_guard
 from native_recovery_container import (
     TRANSPORT_GATE_MOUNT, TRANSPORT_GATE_PLAN, TRANSPORT_GATE_ROOT, runtime_command,
@@ -20,7 +23,9 @@ from native_recovery_container import (
 from start_boundary import _digest, _encoded
 
 ENV = 'GITHUB_ACTIONS,GITHUB_REPOSITORY,GITHUB_REF,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_ARCH'
-REF = 'refs/heads/codex/f07-b02-ai-original-routed-20261202'
+AI_REF = 'refs/heads/codex/f07-b02-ai-original-routed-20261202'
+QS_REF = 'refs/heads/codex/f07-b02-qs-original-routed-20261202'
+DATABASES = {'mysql': ('3306', RECOVERY_MYSQL_HOST), 'mongo': ('27017', RECOVERY_MONGO_HOST)}
 LABEL = 'codex.f07.routed-project'
 RELAY = '192.0.2.3'
 PEERS = 'docker.io/library/python@sha256:a61cbd76a882645de7f91423329fe43a67eed60d7da24f9e5331414bb3618b20'
@@ -60,7 +65,10 @@ time.sleep(1400)
 
 def guard():
     ci_guard(os.environ)
-    assert os.environ.get('GITHUB_REPOSITORY') == 'FangcunMount/infra' and os.environ.get('GITHUB_REF') == REF
+    assert os.environ.get('GITHUB_REPOSITORY') == 'FangcunMount/infra'
+    ref = os.environ.get('GITHUB_REF')
+    assert ref in (AI_REF, QS_REF)
+    return ref
 
 
 def cmd(*args, text=None, timeout=7, fds=()):
@@ -136,22 +144,25 @@ def configure(fd, candidate, mapping):
 
 
 def release(spec):
-    guard()
+    ref = guard()
     assert os.geteuid()==0
+    assert spec['database'] == 'mysql' or (ref == QS_REF and spec['database'] == 'mongo')
+    database_port, database_host = DATABASES[spec['database']]
     step=_digest(spec['step_sha'])
     command=spec['command']
     assert command in ('recover','resolve-notice','verify-resolution')
     name='native-container-'+step
     gate=transport_gate_directory(spec['transport_gate'])
     mapping=spec['mapping']
-    assert len(mapping)==4 and {'9876','10911','3306'} < mapping.keys()
+    assert len(mapping)==4 and {'9876','10911',database_port} < mapping.keys()
+    assert not ({'3306', '27017'} - {database_port}) & mapping.keys()
     assert mapping['10911']==RECOVERY_BROKER_IP
     assert all(port==str(int(port)) and 1<=int(port)<=65535 for port in mapping)
     assert all(str(ipaddress.IPv4Address(ip))==ip and ip.startswith('172.31.80.') for ip in mapping.values())
     token=bytes.fromhex(spec['marker'])
     assert len(token)==32 and sha256(token).hexdigest()==spec['transport_gate']['marker_sha256']
     assert spec['transport_gate']['hosts']=={
-        RECOVERY_MYSQL_HOST:mapping['3306'], RECOVERY_NAMESERVER_HOST:mapping['9876']}
+        database_host:mapping[database_port], RECOVERY_NAMESERVER_HOST:mapping['9876']}
     deadline=time.monotonic()+25
     while time.monotonic()<deadline:
         matches=docker('ps','--no-trunc','-q','--filter','name=^/'+name+'$').splitlines()
@@ -200,7 +211,8 @@ def release(spec):
         assert parent==normalized(cmd('/usr/sbin/iptables-save'))
         report=dict(step=step,command=command,container_id=cid,pid=pid,namespace_inode=ns.st_ino,
                     started_at=first[1],namespace_device=ns.st_dev,
-                    endpoint=first[2],rules_sha256=digest,ports=sorted(map(int,mapping)),root_rules_unchanged=True)
+                    endpoint=first[2],rules_sha256=digest,ports=sorted(map(int,mapping)),root_rules_unchanged=True,
+                    database=spec['database'])
         publish(gate/'transport.json',_encoded(report))
         publish(gate/'ready',token)
     print(json.dumps(report))
@@ -209,9 +221,13 @@ def release(spec):
 class RoutedRecovery(CoordinatedRecovery):
     container_plan_schema=TRANSPORT_GATE_PLAN
 
-    def __init__(self, root, repo, broker, project, image, proof, run, grpc_port):
-        guard()
-        super().__init__(root,repo,broker,project,image,proof,run)
+    def __init__(self, root, repo, broker, project, image, proof, run, grpc_port, *, owner='ai.mysql'):
+        ref = guard()
+        assert (ref == AI_REF and owner == 'ai.mysql') or (ref == QS_REF and owner in ('qs.mysql', 'qs.mongo'))
+        include_mongo = ref == QS_REF
+        self.database = owner.split('.')[1]
+        database_port, database_host = DATABASES[self.database]
+        super().__init__(root,repo,broker,project,image,proof,run,mongo=include_mongo)
         self.project=project
         net=inspect('network',self.network)
         addresses={}
@@ -219,11 +235,12 @@ class RoutedRecovery(CoordinatedRecovery):
             row=inspect('container',member)
             role=row['Config']['Labels']['com.docker.compose.service']
             addresses[role]=net['Containers'][member]['IPv4Address'].split('/')[0]
-        assert set(addresses)=={'broker','nameserver','mysql'} and addresses['broker']==RECOVERY_BROKER_IP
-        assert grpc_port not in (9876,10911,3306)
-        self.mapping={str(grpc_port):addresses['broker'],'9876':addresses['nameserver'],
-                      '10911':addresses['broker'],'3306':addresses['mysql']}
-        self.hosts={RECOVERY_MYSQL_HOST:addresses['mysql'],RECOVERY_NAMESERVER_HOST:addresses['nameserver']}
+        services = {'broker', 'mysql', 'nameserver'} | ({'mongo'} if include_mongo else set())
+        assert set(addresses) == services and addresses['broker'] == RECOVERY_BROKER_IP
+        assert grpc_port not in (9876, 10911, 3306, 27017)
+        self.mapping = {str(grpc_port): addresses['broker'], '9876': addresses['nameserver'],
+                        '10911': addresses['broker'], database_port: addresses[self.database]}
+        self.hosts = {database_host: addresses[self.database], RECOVERY_NAMESERVER_HOST: addresses['nameserver']}
         backend=self.network
         self.name=project+'-routed'
         self.network=self.relay=None
@@ -271,7 +288,7 @@ class RoutedRecovery(CoordinatedRecovery):
         gate,token=self.gates[name]
         container=json.loads(cmd('/usr/bin/sudo','-n','/usr/bin/cat',str(self.root/(name+'-container.json'))))
         request=dict(step_sha=digest,command=container['command'],image=self.image,transport_gate=gate,marker=token.hex(),
-                     mapping=self.mapping,network=self.network,relay=self.relay,project=self.project,
+                     mapping=self.mapping,database=self.database,network=self.network,relay=self.relay,project=self.project,
                      relay_endpoint=self.network_members[self.relay]['endpoint_id'])
         with ThreadPoolExecutor(max_workers=1) as pool:
             handle=pool.submit(super().start_coordinator,plan,digest,op)

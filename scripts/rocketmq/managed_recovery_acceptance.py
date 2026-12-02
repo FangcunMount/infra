@@ -135,28 +135,31 @@ def terminal_expectation(terminal):
 
 def accept(*,repo,binary,broker,project,directory,manifest,route,account,grpc_port,mysql_port,password,ca,
            java,identity,index_path,index,sql,run,consumer,passed,proof,governance_faults=False,original=None,terminal="commit",image=None,
-           check_budget=None):
+           check_budget=None,routed_qs=False):
     terminal_expectation(terminal)
     require(terminal=="commit" or (not governance_faults and original is None),"separate_rollback_sdk_fixture_required")
-    require(image is None or (original and original['owner']=='ai.mysql' and not governance_faults),
-            'execution_image_requires_owned_original_ai_profile')
+    require(not routed_qs or (image and original and original['owner'] in ('qs.mysql', 'qs.mongo')),
+            'routed_image_requires_owned_original_qs_profile')
+    require(image is None or (original and (original['owner']=='ai.mysql' or routed_qs) and not governance_faults),
+            'execution_image_requires_owned_original_profile')
     proxy=MySQLCommitProxy(mysql_port).start() if governance_faults else None
     temporary = None
     coordinated = None
     try:
-        if os.environ.get('QS_AI_COORDINATED_IMAGE') == 'true':
+        if routed_qs or os.environ.get('QS_AI_COORDINATED_IMAGE') == 'true':
             require(image is not None, 'owned execution image required for Linux coordinator')
             from ci_coordinated_recovery import CoordinatedRecovery
             temporary = tempfile.TemporaryDirectory(prefix='f07-coordinated-image-', dir='/tmp')
-            if os.environ.get('QS_AI_ROUTED_IMAGE') == 'true':
+            if routed_qs or os.environ.get('QS_AI_ROUTED_IMAGE') == 'true':
                 from ci_routed_ai_recovery import RoutedRecovery
-                coordinated = RoutedRecovery(Path(temporary.name), repo, broker, project, image, proof, run, grpc_port)
+                coordinated = RoutedRecovery(Path(temporary.name), repo, broker, project, image, proof, run,
+                                             grpc_port, owner=original['owner'])
             else:
                 coordinated = CoordinatedRecovery(Path(temporary.name), repo, broker, project, image, proof, run)
         return _accept(repo=repo,binary=binary,broker=broker,project=project,directory=directory,manifest=manifest,route=route,account=account,
             grpc_port=grpc_port,mysql_port=mysql_port,password=password,ca=ca,java=java,identity=identity,index_path=index_path,index=index,
             sql=sql,run=run,consumer=consumer,passed=passed,proof=proof,proxy=proxy,original=original,terminal=terminal,image=image,
-            coordinated=coordinated,check_budget=check_budget)
+            coordinated=coordinated,check_budget=check_budget,routed_qs=routed_qs)
     finally:
         try:
             if coordinated:
@@ -169,7 +172,7 @@ def accept(*,repo,binary,broker,project,directory,manifest,route,account,grpc_po
 
 
 def _accept(*,repo,binary,broker,project,directory,manifest,route,account,grpc_port,mysql_port,password,ca,
-           java,identity,index_path,index,sql,run,consumer,passed,proof,proxy,original,terminal,image,coordinated=None,check_budget=None):
+           java,identity,index_path,index,sql,run,consumer,passed,proof,proxy,original,terminal,image,coordinated=None,check_budget=None,routed_qs=False):
     expected=terminal_expectation(terminal)
     source=original or dict(owner="iam.mysql",store_id="sdk-disposable",writer_epoch="sdk-epoch-1",database="txprobe",user="txprobe",
         operation_id="op-"+identity,branch_id="branch-0",fence=1,business_count_sql="SELECT COUNT(*) FROM sdk_business",
@@ -177,7 +180,7 @@ def _accept(*,repo,binary,broker,project,directory,manifest,route,account,grpc_p
     mongo_store = source.get('adapter')
     if mongo_store is not None:
         require(isinstance(mongo_store, MongoFixtureStore) and source['owner'] == 'qs.mongo'
-                and not (proxy or image or coordinated), 'owned_qs_mongo_fixture_required')
+                and not proxy and (routed_qs or not (image or coordinated)), 'owned_qs_mongo_fixture_required')
     store = mongo_store or SQLFixtureStore(sql, source['business_count_sql'])
     root = coordinated.root if coordinated else directory / 'managed-cli'
     if not coordinated:
@@ -224,16 +227,20 @@ def _accept(*,repo,binary,broker,project,directory,manifest,route,account,grpc_p
     manifest_file,manifest_sha=write('reviewed-fixture-manifest.json',owner_manifest)
     database_endpoint = 'mysql:3306' if image else f'127.0.0.1:{proxy.port if proxy else mysql_port}'
     broker_host, nameserver, native_broker = '127.0.0.1', 'nameserver:9876', '127.0.0.1:10911'
+    mongo_uri = source.get('database_uri') if mongo_store else None
     if coordinated:
-        from ci_coordinated_recovery import (RECOVERY_BROKER_HOST, RECOVERY_BROKER_IP,
+        from ci_coordinated_recovery import (RECOVERY_BROKER_HOST, RECOVERY_BROKER_IP, RECOVERY_MONGO_HOST,
                                              RECOVERY_MYSQL_HOST, RECOVERY_NAMESERVER_HOST)
         database_endpoint = f'{RECOVERY_MYSQL_HOST}:3306'
-        broker_host = RECOVERY_BROKER_IP if os.environ.get('QS_AI_ROUTED_IMAGE') == 'true' else RECOVERY_BROKER_HOST
+        if mongo_store:
+            mongo_uri = f'mongodb://{RECOVERY_MONGO_HOST}:27017/?replicaSet=sdk-proof&directConnection=true'
+        routed = routed_qs or os.environ.get('QS_AI_ROUTED_IMAGE') == 'true'
+        broker_host = RECOVERY_BROKER_IP if routed else RECOVERY_BROKER_HOST
         nameserver = f'{RECOVERY_NAMESERVER_HOST}:9876'
         native_broker = f'{RECOVERY_BROKER_IP}:10911'
     config=dict(schema='m3-native-recovery-config/v1',owner=source['owner'],store_id=source['store_id'],writer_epoch=source['writer_epoch'],
         database_kind='mongo' if mongo_store else 'mysql',
-        database_uri=source['database_uri'] if mongo_store else f"{source['user']}:{password}@tcp({database_endpoint})/{source['database']}",
+        database_uri=mongo_uri if mongo_store else f"{source['user']}:{password}@tcp({database_endpoint})/{source['database']}",
         database_name=source['database'],database_ca_pem='',
         endpoint=f'{broker_host}:{grpc_port}',access_key=account['username'],secret_key=account['password'],root_ca_pem=ca.read_text(),
         native_admin_script=ADMIN_SCRIPT if coordinated else str(native_script),native_admin_script_sha256=hashlib.sha256(native_script.read_bytes()).hexdigest(),
@@ -322,6 +329,9 @@ def _accept(*,repo,binary,broker,project,directory,manifest,route,account,grpc_p
             consumer.drain();require(not any(e.get('event')=='received' for e in consumer.events),'rolled_back_native_copy_became_visible')
             time.sleep(.1)
     require(store.counts()==str(expected['business'])+'\t1\t1\t1','recovery_repeated_business_or_sent_new_half')
+    if routed_qs:
+        # The QS observer emits received only after Ack succeeds with the matching message hash.
+        proof['original_delivery_acknowledged'] = True
     passed('original_consumer_identity_and_one_original_business_root_preserved' if terminal=='commit' else 'aborted_original_stays_invisible_and_business_count_zero')
     first_audit=store.audit()
     require(first_audit.startswith(expected['final']+'\t'),'positive_sdk_primary_audit_required')

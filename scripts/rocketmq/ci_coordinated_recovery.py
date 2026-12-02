@@ -21,6 +21,7 @@ from start_boundary import _digest, _encoded
 RECOVERY_BROKER_IP = '172.31.80.10'
 RECOVERY_BROKER_HOST = 'fixture-recovery-broker'
 RECOVERY_MYSQL_HOST = 'fixture-recovery-mysql'
+RECOVERY_MONGO_HOST = 'fixture-recovery-mongo'
 RECOVERY_NAMESERVER_HOST = 'fixture-recovery-nameserver'
 IP = '/usr/sbin/ip'
 
@@ -117,15 +118,18 @@ class CoordinatedHostIngress:
                     raise RuntimeError('owned Broker loopback address remained')
 
 
-def add_recovery_bridge(spec):
+def add_recovery_bridge(spec, *, mongo=False):
     """Keep published test ports on rocketmq and recovery on its own bridge."""
     spec['networks']['recovery'] = {
         'driver': 'bridge', 'internal': True, 'enable_ipv6': False,
         'driver_opts': {IPV4_GATEWAY_MODE: 'isolated'},
         'ipam': {'config': [{'subnet': '172.31.80.0/24'}]},
     }
-    for service, alias in (('broker', RECOVERY_BROKER_HOST), ('mysql', RECOVERY_MYSQL_HOST),
-                           ('nameserver', RECOVERY_NAMESERVER_HOST)):
+    peers = {'broker': RECOVERY_BROKER_HOST, 'mysql': RECOVERY_MYSQL_HOST,
+             'nameserver': RECOVERY_NAMESERVER_HOST}
+    if mongo:
+        peers['mongo'] = RECOVERY_MONGO_HOST
+    for service, alias in peers.items():
         spec['services'][service]['networks'] = {'rocketmq': {}, 'recovery': {'aliases': [alias]}}
     spec['services']['broker']['networks']['recovery']['ipv4_address'] = RECOVERY_BROKER_IP
 
@@ -133,7 +137,7 @@ def add_recovery_bridge(spec):
 class CoordinatedRecovery:
     container_plan_schema = REVIEWED_MEMBERS_PLAN
 
-    def __init__(self, root, repo, broker, project, image, proof, run):
+    def __init__(self, root, repo, broker, project, image, proof, run, *, mongo=False):
         ci_guard(os.environ)
         self.root, self.image, self.proof, self.run = root, image, proof, run
         item, = json.loads(run(['docker', 'container', 'inspect', broker]).stdout)
@@ -149,12 +153,13 @@ class CoordinatedRecovery:
         assert network['Options'][IPV4_GATEWAY_MODE] == 'isolated'
         self.network, self.name = _digest(network['Id']), name
         members = network['Containers']
-        assert len(members) == 3 and item['Id'] in members
+        services = {'broker', 'mysql', 'nameserver'} | ({'mongo'} if mongo else set())
+        assert len(members) == len(services) and item['Id'] in members
         attached = json.loads(run(['docker', 'container', 'inspect', *sorted(members)]).stdout)
         labels = [container['Config']['Labels'] for container in attached]
         assert {container['Id'] for container in attached} == set(members)
         assert all(label['com.docker.compose.project'] == project for label in labels)
-        assert {label['com.docker.compose.service'] for label in labels} == {'broker', 'mysql', 'nameserver'}
+        assert {label['com.docker.compose.service'] for label in labels} == services
         self.network_members = {
             cid: {'endpoint_id': member['EndpointID'], 'ipv4_address': member['IPv4Address']}
             for cid, member in members.items()

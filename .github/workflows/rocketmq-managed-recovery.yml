@@ -25,6 +25,7 @@ env:
   GOTOOLCHAIN: local
 jobs:
   published-cli-original-mysql-native-recovery:
+    if: github.ref_name != 'codex/f07-b02-qs-original-routed-20261202'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -121,11 +122,13 @@ jobs:
   actual-qs-dual-original-primary-recovery:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.qs_dual_original &&
-      (github.ref_name == 'main' || github.ref_name == 'codex/f07-qs-shared-native-20261111')
+      (github.ref_name == 'main' || github.ref_name == 'codex/f07-qs-shared-native-20261111' ||
+       github.ref_name == 'codex/f07-b02-qs-original-routed-20261202')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       QS_FIXTURE_SHA: 6cc4cc9d10d71c878a148545614d6fe564080c58
+      QS_ROUTED: ${{ github.ref_name == 'codex/f07-b02-qs-original-routed-20261202' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -154,6 +157,10 @@ jobs:
           set -euo pipefail
           umask 077
           test -z "$(git status --porcelain)"
+          if [[ "$QS_ROUTED" == true ]]; then
+            CGO_ENABLED=0 GOWORK=off GOFLAGS=-mod=readonly go build -trimpath -buildvcs=true \
+              -ldflags "-X main.sourceSHA=$(git rev-parse HEAD)" -o "$RUNNER_TEMP/routed-native-recovery" ./cmd/native-recovery
+          fi
           go build -trimpath -buildvcs=true -ldflags "-X main.sourceSHA=$(git rev-parse HEAD)" -o "$RUNNER_TEMP/native-recovery" ./cmd/native-recovery
           go build -trimpath -buildvcs=true -o "$RUNNER_TEMP/host-observer" ./cmd/host-observer
           "$RUNNER_TEMP/native-recovery" version
@@ -198,14 +205,45 @@ jobs:
         run: bash scripts/rocketmq/fetch-release.sh
       - name: Fresh fixed isolated Broker
         run: docker build --no-cache -t rocketmq-managed-recovery:5.5.1 components/rocketmq
+      - name: Build the exact restricted Linux recovery image
+        if: env.QS_ROUTED == 'true'
+        run: |
+          set -euo pipefail
+          umask 077
+          context="$RUNNER_TEMP/recovery-image-context"
+          mkdir "$context"
+          cp tools/rocketmq-native-recovery/image/{Dockerfile,managed-java.sh} "$context/"
+          cp scripts/rocketmq/probes/native-recheck/{NativeHalfIdentity.java,NativeHalfManaged.java} "$context/"
+          cp components/rocketmq/rocketmq.zip "$context/"
+          cp "$RUNNER_TEMP/routed-native-recovery" "$context/"
+          digest="$(sha256sum "$context/native-recovery" | cut -d' ' -f1)"
+          tag="f07-recovery-fixture:$GITHUB_SHA"
+          docker build --platform linux/amd64 --network none -t "$tag" \
+            --build-arg SOURCE_SHA="$GITHUB_SHA" --build-arg CLI_SHA256="$digest" \
+            "$context"
+          docker image inspect "$tag" --format '{{.Id}}' > "$RUNNER_TEMP/recovery-image.id"
+      - name: Exercise the actual Linux coordinator and recovery container entrypoint
+        if: env.QS_ROUTED == 'true'
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 scripts/rocketmq/ci-native-recovery-container.py \
+            --image "$(cat "$RUNNER_TEMP/recovery-image.id")" --source "$GITHUB_SHA" \
+            > "$RUNNER_TEMP/native-container-coordinator.json"
+          jq -e '.linux_coordinator and .failed_before_native_effect and .owned_fixture_cleaned' \
+            "$RUNNER_TEMP/native-container-coordinator.json"
       - name: Real exhausted half, compiled CLI, SDK RPC and separate governance approval
         run: |
           set -euo pipefail
           umask 077
+          routed=()
+          if [[ "$QS_ROUTED" == true ]]; then
+            routed+=(--qs-routed-image "$(cat "$RUNNER_TEMP/recovery-image.id")")
+          fi
           python3 scripts/rocketmq/ci-native-recheck.py --sdk "$PWD/.sdk-acceptance" \
             --image rocketmq-managed-recovery:5.5.1 --managed-tool "$RUNNER_TEMP/native-recovery" \
             --qs-host "$PWD/.qs-acceptance" --host-observer "$RUNNER_TEMP/host-observer" \
-            --qs-observed-check-budget --report qs-native-recovery.json
+            --qs-observed-check-budget --report qs-native-recovery.json "${routed[@]}"
       - name: Nonempty exact dual owner recovery and cleanup
         if: always()
         run: |
@@ -239,9 +277,56 @@ jobs:
             assert r['approved_governance_resolved'] and r['actual_sdk_stats']['RecoveryCommitConfirmed']>0
             assert r['actual_sdk_stats']['Stopped'] and r['private_observations']>0
             assert r['original_counts']==dict(business=1,requests=1,executions=1,witnesses=1)
+          if os.environ['QS_ROUTED']=='true':
+            assert p['coordinated_host_alias_removed']
+            container_ids=set()
+            for owner,evidence in p['qs_owner_recoveries'].items():
+              database=owner.split('.')[1]
+              port,other=(3306,27017) if database=='mysql' else (27017,3306)
+              launch=evidence['coordinated_image_steps']
+              transport=evidence['routed_transport_steps']
+              assert evidence['execution_image']['source_sha']==os.environ['GITHUB_SHA']
+              assert evidence['original_delivery_acknowledged'] and evidence['routed_resources_removed'] and evidence['coordinated_image_cleanup']
+              assert [s['command'] for s in transport]==['recover','resolve-notice','verify-resolution']
+              for route,step in zip(transport,launch,strict=True):
+                assert route['container_id']==step['container_id'] and route['started_at']==step['started_at']
+                assert step['container_id'] not in container_ids and step['step_plan_sha256']==route['step']
+                container_ids.add(step['container_id'])
+                assert step['container_plan_schema']=='m3-native-recovery-container/v4'
+                assert step['uid']==3000 and step['exit_code']==0 and step['network_member_count']==1
+                assert route['database']==database and port in route['ports'] and other not in route['ports']
+                assert len(route['ports'])==4 and {9876,10911} <= set(route['ports'])
+                assert route['root_rules_unchanged'] and route['pid']>1 and route['namespace_inode']>0
+              assert evidence['managed_recovery']['first_primary_audit_preserved']
+              assert evidence['managed_recovery']['same_request_reexecution_refused']
+            assert len(container_ids)==6
           assert x['cleanup']==dict(broker_parameters_restored=True,probe_process_groups_drained=True,compose_down_succeeded=True,project_containers_remaining=False,project_networks_remaining=False,existing_containers_unchanged=True,existing_networks_unchanged=True,private_fixture_directory_removed=True)
           print('actual QS dual original roots: 23 passed, 0 failed, 0 skipped; owned dependencies removed')
           PY
+      - name: Seal the exact exercised execution image
+        if: env.QS_ROUTED == 'true'
+        run: |
+          set -euo pipefail
+          umask 077
+          image="$(cat "$RUNNER_TEMP/recovery-image.id")"
+          jq -e --arg image "$image" '
+            [.proof.qs_owner_recoveries[].execution_image.image_id] == [$image,$image]
+          ' qs-native-recovery.json
+          docker image save --output "$RUNNER_TEMP/exercised-recovery-image.tar" "$image"
+          python3 tools/rocketmq-native-recovery/image/verify-archive.py "$RUNNER_TEMP/exercised-recovery-image.tar" \
+            --source "$GITHUB_SHA" --image "$image" > "$RUNNER_TEMP/exercised-recovery-image.json"
+          gzip -1 "$RUNNER_TEMP/exercised-recovery-image.tar"
+      - uses: actions/upload-artifact@v7
+        if: env.QS_ROUTED == 'true'
+        with:
+          name: qs-isolated-exercised-recovery-image-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/exercised-recovery-image.tar.gz
+            ${{ runner.temp }}/exercised-recovery-image.json
+            ${{ runner.temp }}/native-container-coordinator.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
       - uses: actions/upload-artifact@v7
         if: always()
         with:

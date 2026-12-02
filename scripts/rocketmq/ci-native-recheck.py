@@ -77,6 +77,7 @@ def main():
     parser.add_argument('--qs-host',type=Path,help='actual original QS dual owners/stores, isolated fixture only')
     parser.add_argument('--qs-observed-check-budget', action='store_true',
                         help='keep the observed check interval and count in the isolated original QS fixture')
+    parser.add_argument('--qs-routed-image', help='source-bound execution image for the owned QS routed fixture')
     args = parser.parse_args()
     ci_guard(os.environ)  # Never construct a client or invoke Docker on a workstation.
     require(not args.governance_faults or args.managed_tool is not None,'managed_cli_required_for_governance_faults')
@@ -85,6 +86,12 @@ def main():
                                 and not args.governance_faults and args.terminal == 'commit'),
             'separate_actual_qs_managed_profile_required')
     require(not args.qs_observed_check_budget or args.qs_host, 'observed_check_budget_requires_qs_host')
+    require(not args.qs_routed_image or (args.qs_host and args.qs_observed_check_budget),
+            'routed_image_requires_qs_observed_profile')
+    if args.qs_routed_image:
+        from ci_coordinated_recovery import CoordinatedHostIngress, RECOVERY_BROKER_IP, add_recovery_bridge
+        from ci_routed_ai_recovery import guard, QS_REF
+        require(guard() == QS_REF, 'exact_qs_routed_fixture_required')
     fixture_parameters = OBSERVED_QS_PARAMETERS if args.qs_observed_check_budget else PARAMETERS
     require(args.terminal=='commit' or (args.managed_tool and not args.iam_host and not args.governance_faults),'separate_compiled_rollback_profile_required')
     require(not args.report.exists() and not args.report.is_symlink(), 'report_already_exists')
@@ -138,6 +145,7 @@ def main():
         return query
     def sql(query):
         return sql_for(original_database)(query)
+    host_ingress = None
     try:
         before = {kind: ids(kind) for kind in ('containers', 'networks')}
         image = run(['docker', 'image', 'inspect', args.image, '--format', '{{.Id}}']).stdout.strip()
@@ -162,13 +170,17 @@ def main():
             names += ('m3-qs-apiserver', 'm3-qs-mongo', 'm3-qs-worker')
         accounts = {name: dict(username='m2-'+name, password=secrets.token_hex(32)) for name in names}
         password = secrets.token_hex(32)
-        render(accounts, config, '127.0.0.1', repo/'components/rocketmq')
+        broker_host = RECOVERY_BROKER_IP if args.qs_routed_image else '127.0.0.1'
+        broker_san = 'IP:127.0.0.1,DNS:localhost,DNS:nameserver,DNS:broker'
+        if args.qs_routed_image:
+            broker_san += f',IP:{broker_host}'
+        render(accounts, config, broker_host, repo/'components/rocketmq')
         with (config/'broker.conf').open('a') as stream:
             stream.write(''.join(f'{key}={value}\n' for key, value in fixture_parameters.items()))
         proxy = json.loads((config/'proxy.json').read_text()); proxy['grpcServerPort'] = grpc_port
         (config/'proxy.json').write_text(json.dumps(proxy))
         run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=rocketmq-m2-isolated',
-             '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:nameserver,DNS:broker',
+             '-addext', f'subjectAltName={broker_san}',
              '-keyout', str(config/'tls/server.key'), '-out', str(config/'tls/server.crt')])
         ca = directory/'ca.crt'; shutil.copyfile(config/'tls/server.crt', ca); ca.chmod(0o600)
         run(['docker', 'run', '--rm', '--user', '0', '--entrypoint', 'bash', '-v', str(config)+':/config',
@@ -194,10 +206,15 @@ def main():
         if args.qs_host:
             spec['services']['mongo']=dict(image=mongo_image,command=['mongod','--replSet','sdk-proof','--bind_ip_all','--wiredTigerCacheSizeGB','0.25'],ports=[f'127.0.0.1:{mongo_port}:27017'],networks=['rocketmq'],mem_limit='512m',cpus=1,tmpfs=['/data/db','/data/configdb'],
                 healthcheck=dict(test=['CMD','mongosh','--quiet','--eval','db.adminCommand({ping:1})'],interval='3s',timeout='3s',retries=50))
+        if args.qs_routed_image:
+            add_recovery_bridge(spec, mongo=True)
         compose_file = directory/'compose.json'; write_private(compose_file, spec)
         compose = ['docker', 'compose', '-p', project, '-f', str(compose_file)]
         stage = 'owned_dependencies_start'
         run(compose+['up', '-d', '--wait', '--wait-timeout', '180'], timeout=240)
+        if args.qs_routed_image:
+            host_ingress = CoordinatedHostIngress(project, run)
+            host_ingress.start(grpc_port)
         before_parameters = common.broker_parameters(admin('getBrokerConfig'))
         require(before_parameters == fixture_parameters, 'actual_parameters_required')
         proof['parameters_before'] = before_parameters
@@ -247,7 +264,8 @@ def main():
             qs_accept(source=args.qs_host.resolve(),repo=repo,binary=args.managed_tool.resolve(),observer_binary=args.host_observer.resolve(),broker=broker,project=project,directory=directory,
                 manifest=manifest,grpc_port=grpc_port,mysql_port=mysql_port,mongo_port=mongo_port,password=password,ca=ca,accounts=accounts,java=java,mongo=mongo,sql_for=sql_for,run=run,common=common,probes=probes,admin=admin,
                 read_parameters=lambda:common.broker_parameters(admin('getBrokerConfig')),parameters=before_parameters,
-                passed=passed,proof=proof,observed_check_budget=args.qs_observed_check_budget)
+                passed=passed,proof=proof,observed_check_budget=args.qs_observed_check_budget,
+                recovery_image=args.qs_routed_image)
             require(report['passed']==23,'full_actual_qs_original_recovery_matrix_required')
             require(not run(['git','status','--porcelain','--untracked-files=no'],cwd=sdk).stdout,'sdk_source_changed')
             proof['sdk_tracked_sources_clean']=True
@@ -434,6 +452,13 @@ def main():
             report['cleanup']['project_containers_remaining'] = bool(run(['docker','ps','-aq','--filter','label=com.docker.compose.project='+project]).stdout.strip())
             report['cleanup']['project_networks_remaining'] = bool(run(['docker','network','ls','-q','--filter','label=com.docker.compose.project='+project]).stdout.strip())
         else: report['cleanup']['compose_not_started'] = True
+        if host_ingress:
+            try:
+                host_ingress.close()
+                proof['coordinated_host_alias_removed'] = True
+            except Exception:
+                report['failed'] = 1
+                report['failure'] = report['failure'] or 'owned_host_ingress_cleanup'
         for kind, original in before.items():
             report['cleanup']['existing_'+kind+'_unchanged'] = original == ids(kind)
         try:

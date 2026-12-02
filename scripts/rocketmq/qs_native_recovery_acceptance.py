@@ -44,7 +44,7 @@ def metadata(value):
 
 def accept(*,source,repo,binary,observer_binary,broker,project,directory,manifest,grpc_port,mysql_port,mongo_port,password,ca,
            accounts,java,mongo,sql_for,run,common,probes,admin,read_parameters,parameters,passed,proof,
-           observed_check_budget=False):
+           observed_check_budget=False,recovery_image=None):
     require(run(['git','rev-parse','HEAD'],cwd=source).stdout.strip()==SOURCE and not run(['git','status','--porcelain'],cwd=source).stdout,'fixed_clean_original_qs_source_required')
     env=dict(os.environ,GOWORK='off',GOTOOLCHAIN='local',GOFLAGS='-mod=readonly')
     module=json.loads(run(['go','list','-m','-json','github.com/FangcunMount/reliable-messaging'],cwd=source,env=env).stdout);validate_recovery_module(module)
@@ -133,7 +133,8 @@ def accept(*,source,repo,binary,observer_binary,broker,project,directory,manifes
         managed_accept(repo=repo,binary=binary,broker=broker,project=project,directory=scoped,manifest=manifest,route=chosen,account=accounts['m3-qs-apiserver' if owner=='qs.mysql' else 'm3-qs-mongo'],
             grpc_port=grpc_port,mysql_port=mysql_port,password=password,ca=ca,java=java,identity=b['message_id'],index_path=root/('native-'+owner+'.json'),index=indices[owner],sql=sql_for(original['database']),run=run,
             consumer=observer,passed=lambda name,owner=owner:passed(owner+'_'+name),proof=owner_proof,original=plan,
-            check_budget=parameters if observed_check_budget else None)
+            check_budget=parameters if observed_check_budget else None,
+            image=recovery_image,routed_qs=recovery_image is not None)
     write('verify',dict(continue_owned_fixture=True))
     try:actor.finish(timeout=45)
     except Exception:diagnostic();raise
