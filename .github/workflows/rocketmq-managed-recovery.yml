@@ -25,7 +25,7 @@ env:
   GOTOOLCHAIN: local
 jobs:
   published-cli-original-mysql-native-recovery:
-    if: github.ref_name != 'codex/f07-b02-field-transport-qs-ci-20261202'
+    if: github.ref_name != 'codex/f07-b02-relay-user-qs-ci-20261202'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -123,12 +123,12 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.qs_dual_original &&
       (github.ref_name == 'main' || github.ref_name == 'codex/f07-qs-shared-native-20261111' ||
-       github.ref_name == 'codex/f07-b02-field-transport-qs-ci-20261202')
+       github.ref_name == 'codex/f07-b02-relay-user-qs-ci-20261202')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       QS_FIXTURE_SHA: 6cc4cc9d10d71c878a148545614d6fe564080c58
-      QS_ROUTED: ${{ github.ref_name == 'codex/f07-b02-field-transport-qs-ci-20261202' && 'true' || 'false' }}
+      QS_ROUTED: ${{ github.ref_name == 'codex/f07-b02-relay-user-qs-ci-20261202' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -298,6 +298,7 @@ jobs:
                 assert len(route['ports'])==4 and {9876,10911} <= set(route['ports'])
                 assert route['root_rules_unchanged'] and route['pid']>1 and route['namespace_inode']>0
                 assert re.fullmatch(r'[0-9a-f]{64}', route['transport_plan_sha256'])
+                assert route['relay_user']=='101:101'
               assert evidence['managed_recovery']['first_primary_audit_preserved']
               assert evidence['managed_recovery']['same_request_reexecution_refused']
             assert len(container_ids)==6
