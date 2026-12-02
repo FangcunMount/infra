@@ -78,7 +78,7 @@ def verify(kind, run_id, head, prefix, directory):
                 'SHA256SUMS', image_tar, manifest_name, 'image.id', 'version.json', coordinator_name, 'sdk-module.json'}
             for name in LAUNCHERS:
                 actual = bundle.read(name)
-                expected = subprocess.check_output(['git','show',f'{PRODUCT}:scripts/rocketmq/{name}'], cwd=ROOT)
+                expected = subprocess.check_output(['git','show',f'{PRODUCT}:scripts/rocketmq/{name}'], cwd=ROOT/'reviewed-product')
                 assert actual == expected
                 signatures[name] = sha256(actual).hexdigest()
             version = json.loads(bundle.read('version.json'))
@@ -89,7 +89,7 @@ def verify(kind, run_id, head, prefix, directory):
         with bundle.open(image_tar) as compressed, GzipFile(fileobj=compressed) as archive, raw.open('xb') as contents:
             shutil.copyfileobj(archive, contents, length=1024 * 1024)
     check = json.loads(subprocess.check_output([
-        'python3','-B',str(ROOT/'tools/rocketmq-native-recovery/image/verify-archive.py'),str(raw),
+        'python3','-B',str(ROOT/'reviewed-product/tools/rocketmq-native-recovery/image/verify-archive.py'),str(raw),
         '--source',manifest['source_sha'],'--image',manifest['image_id']
     ], timeout=90))
     assert check == manifest
