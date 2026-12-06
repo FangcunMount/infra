@@ -27,8 +27,33 @@ PRIVATE_FILE_LIMIT = 65536
 LEGACY_PLAN = 'm3-native-recovery-container/v1'
 ISOLATED_BRIDGE_PLAN = 'm3-native-recovery-container/v2'
 REVIEWED_MEMBERS_PLAN = 'm3-native-recovery-container/v3'
-ISOLATED_PLANS = (ISOLATED_BRIDGE_PLAN, REVIEWED_MEMBERS_PLAN)
+TRANSPORT_GATE_PLAN = 'm3-native-recovery-container/v4'
+MEMBER_PLANS = (REVIEWED_MEMBERS_PLAN, TRANSPORT_GATE_PLAN)
+ISOLATED_PLANS = (ISOLATED_BRIDGE_PLAN, *MEMBER_PLANS)
 IPV4_GATEWAY_MODE = 'com.docker.network.bridge.gateway_mode_ipv4'
+DNS_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
+TRANSPORT_GATE_ROOT = Path('/run/fangcun-native-recovery')
+TRANSPORT_GATE_MOUNT = '/run/native-recovery-transport'
+TRANSPORT_GATE_SECONDS = 6
+TRANSPORT_GATE_SCRIPT = r"""set -eu
+limit=$1
+digest=$2
+shift 2
+ready=/run/native-recovery-transport/ready
+attempt=0
+while [ "$attempt" -le "$limit" ]; do
+    if [ -e "$ready" ] || [ -L "$ready" ]; then
+        [ -f "$ready" ] && [ ! -L "$ready" ] || exit 78
+        actual=$(/usr/bin/sha256sum "$ready") || exit 78
+        [ "${actual%% *}" = "$digest" ] || exit 78
+        exec "$@"
+    fi
+    [ "$attempt" != "$limit" ] || exit 78
+    /bin/sleep 1
+    attempt=$((attempt + 1))
+done
+exit 78
+"""
 
 
 def private_directory(path):
@@ -60,16 +85,60 @@ def require_member_plan(members):
             raise BoundaryError('canonical reviewed network member address required')
 
 
+def transport_gate_directory(gate):
+    if not isinstance(gate, dict) or set(gate) != {'id', 'marker_sha256', 'hosts'}:
+        raise BoundaryError('exact reviewed transport gate required')
+    if not isinstance(gate['id'], str) or not re.fullmatch('[a-f0-9]{32}', gate['id']):
+        raise BoundaryError('exact reviewed transport gate ID required')
+    _digest(gate['marker_sha256'])
+    transport_hosts(gate)
+    path = TRANSPORT_GATE_ROOT / gate['id']
+    for directory in (TRANSPORT_GATE_ROOT, path):
+        try:
+            info = directory.lstat()
+        except OSError as error:
+            raise BoundaryError('root-owned transport gate directory required') from error
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o755
+                or directory.resolve(strict=True) != directory):
+            raise BoundaryError('root-owned transport gate directory required')
+    if any(path.iterdir()):
+        raise BoundaryError('transport gate must be empty before container start')
+    return path
+
+
+def transport_hosts(gate):
+    hosts = gate['hosts']
+    if not isinstance(hosts, dict) or len(hosts) != 2:
+        raise BoundaryError('reviewed MySQL and MongoDB hosts required')
+    formatted = []
+    for name, address in hosts.items():
+        if (not isinstance(name, str) or len(name) > 253 or not any('a' <= c <= 'z' for c in name)
+                or not all(DNS_LABEL.fullmatch(label) for label in name.split('.'))):
+            raise BoundaryError('canonical reviewed transport hostname required')
+        try:
+            peer = ipaddress.IPv4Address(address)
+        except ipaddress.AddressValueError as error:
+            raise BoundaryError('canonical reviewed transport address required') from error
+        if str(peer) != address or peer.is_unspecified or peer.is_loopback or peer.is_multicast or peer.is_link_local:
+            raise BoundaryError('canonical reviewed transport address required')
+        formatted.append(f'{name}:{peer}')
+    return sorted(formatted)
+
+
 def arguments(plan, env):
     fields = {'schema', 'command', 'directory', 'host', 'image_id', 'source_sha',
               'network_id', 'network_name', 'binding_sha256', 'step', 'inputs', 'java'}
     schema = plan.get('schema')
-    if schema == REVIEWED_MEMBERS_PLAN:
+    if schema in MEMBER_PLANS:
         fields.add('network_members')
+    if schema == TRANSPORT_GATE_PLAN:
+        fields.add('transport_gate')
     if set(plan) - {'prior_terminal'} != fields or schema not in (LEGACY_PLAN, *ISOLATED_PLANS):
         raise BoundaryError('exact reviewed container plan required')
-    if schema == REVIEWED_MEMBERS_PLAN:
+    if schema in MEMBER_PLANS:
         require_member_plan(plan['network_members'])
+    if schema == TRANSPORT_GATE_PLAN:
+        transport_gate_directory(plan['transport_gate'])
     prior = plan.get('prior_terminal')
     if 'prior_terminal' in plan:
         if not isinstance(prior, dict) or set(prior) != {'step_plan_sha256', 'observation_sha256'}:
@@ -107,24 +176,11 @@ def arguments(plan, env):
     input_digest(java / 'tools.yml', plan['java']['tools'])
     input_digest(tls / 'server.crt', plan['java']['ca'])
     input_digest(java / 'native-admin.sh', plan['java']['admin_script'])
-    expected = set(INPUTS) if action == 'recover' else set(INPUTS) | {'receipt'}
-    if not isinstance(plan['inputs'], dict) or set(plan['inputs']) != expected:
-        raise BoundaryError('exact reviewed native inputs required')
-    cli = [action, '--directory', str(directory), '--binding-sha', binding,
-           '--step', step, '--step-plan-sha', step_sha]
-    for name in sorted(expected):
-        item = plan['inputs'][name]
+    cli, inputs = frozen_native_arguments(plan, directory, step_sha)
+    for name, path, digest in inputs:
         if name == 'receipt':
-            if not isinstance(item, dict) or set(item) != {'attempt', 'sha256'} or (
-                    not isinstance(item['attempt'], str) or not re.fullmatch(r'native-attempt-[0-9]+', item['attempt'])):
-                raise BoundaryError('receipt must belong to the exact operation')
-            path = private_directory(directory / item['attempt']) / 'receipt.json'
-            digest = item['sha256']
-        else:
-            path = material / (name + '.json')
-            digest = item
+            private_directory(path.parent)
         input_digest(path, digest)
-        cli += ['--' + name, str(path), '--' + name + '-sha', digest]
     config = _json(private_bytes(material / 'config.json', PRIVATE_FILE_LIMIT))
     if not isinstance(config, dict) or (config.get('native_admin_script'), config.get('native_admin_script_sha256')) != (
             ADMIN_SCRIPT, plan['java']['admin_script']):
@@ -132,22 +188,57 @@ def arguments(plan, env):
     return directory, material, java, step_sha, cli
 
 
+
+def frozen_native_arguments(plan, directory, step_sha):
+    action = plan['command']
+    expected = set(INPUTS) if action == 'recover' else set(INPUTS) | {'receipt'}
+    if not isinstance(plan['inputs'], dict) or set(plan['inputs']) != expected:
+        raise BoundaryError('exact reviewed native inputs required')
+    cli = [action, '--directory', str(directory), '--binding-sha', _digest(plan['binding_sha256']),
+           '--step', _step(plan['step']), '--step-plan-sha', _digest(step_sha)]
+    inputs = []
+    for name in sorted(expected):
+        item = plan['inputs'][name]
+        if name == 'receipt':
+            if not isinstance(item, dict) or set(item) != {'attempt', 'sha256'} or (
+                    not isinstance(item['attempt'], str) or not re.fullmatch(r'native-attempt-[0-9]+', item['attempt'])):
+                raise BoundaryError('receipt must belong to the exact operation')
+            path = directory / item['attempt'] / 'receipt.json'
+            digest = _digest(item['sha256'])
+        else:
+            path = directory.parent / 'inputs' / (name + '.json')
+            digest = _digest(item)
+        cli += ['--' + name, str(path), '--' + name + '-sha', digest]
+        inputs.append((name, path, digest))
+    return cli, inputs
+
+
 def bind_mounts(directory, material, java, protected):
     return [(str(directory), str(directory), True), (str(material), str(material), False),
             (str(java), '/run/native-recovery', False), *((str(path), str(path), False) for path in protected)]
 
 
+def runtime_command(plan, cli):
+    native = ['/usr/bin/timeout', '--signal=TERM', '--kill-after=12s', '195s', NATIVE, *cli]
+    if plan['schema'] == TRANSPORT_GATE_PLAN:
+        return ['/bin/sh', '-c', TRANSPORT_GATE_SCRIPT, 'native-recovery-transport',
+                str(TRANSPORT_GATE_SECONDS), plan['transport_gate']['marker_sha256'], *native]
+    return native
+
+
 def create_args(plan, name, cli, mounts):
+    entrypoint, *cmd = runtime_command(plan, cli)
+    hosts = transport_hosts(plan['transport_gate']) if plan['schema'] == TRANSPORT_GATE_PLAN else ()
     return ['create', '--name', name, '--pull', 'never', '--platform', 'linux/amd64',
             '--label', 'native.recovery.step=' + name.removeprefix('native-container-'),
             '--hostname', plan['host'], '--network', plan['network_id'],
             '--read-only', '--user', '3000:3000', '--restart', 'no',
             '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
             '--pids-limit', '64', '--memory', '384m', '--cpus', '1',
+            *[arg for host in hosts for arg in ('--add-host', host)],
             *[arg for source, destination, writable in mounts for arg in (
                 '--mount', f'type=bind,src={source},dst={destination}' + ('' if writable else ',readonly'))],
-            '--entrypoint', '/usr/bin/timeout', plan['image_id'],
-            '--signal=TERM', '--kill-after=12s', '195s', NATIVE, *cli]
+            '--entrypoint', entrypoint, plan['image_id'], *cmd]
 
 
 def docker(args, *, timeout=5):
@@ -166,7 +257,7 @@ def require_reviewed_network(plan):
             network.get('EnableIPv6') is not False or
             (network.get('Options') or {}).get(IPV4_GATEWAY_MODE) != 'isolated'):
         raise BoundaryError('reviewed isolated IPv4 bridge required')
-    if plan['schema'] == REVIEWED_MEMBERS_PLAN:
+    if plan['schema'] in MEMBER_PLANS:
         expected, members = plan['network_members'], network.get('Containers')
         if not isinstance(members, dict) or members.keys() != expected.keys():
             raise BoundaryError('reviewed network member inventory differs')
@@ -177,7 +268,7 @@ def require_reviewed_network(plan):
                 raise BoundaryError('reviewed network member endpoint differs')
 
 
-def require_issued(fd, plan, directory, step_sha):
+def require_issued(fd, plan, directory, step_sha, *, read=_read):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -185,9 +276,9 @@ def require_issued(fd, plan, directory, step_sha):
     else:
         fcntl.flock(fd, fcntl.LOCK_UN)
         raise BoundaryError('coordinator lock is not held')
-    step_bytes = _read(fd, 'reviewed-step-' + step_sha + '.json')
+    step_bytes = read(fd, 'reviewed-step-' + step_sha + '.json')
     step = _json(step_bytes)
-    state = _json(_read(fd, 'state.json'))
+    state = _json(read(fd, 'state.json'))
     binding = plan['binding_sha256']
     if (hashlib.sha256(step_bytes).hexdigest() != step_sha or
             (step['directory'], step['binding_sha256'], step['host'], step['step']) != (
@@ -202,7 +293,7 @@ def require_issued(fd, plan, directory, step_sha):
     if step['kind'] == 'forward-repair':
         names.append('repair-approval-' + step_sha + '.json')
     for name in names:
-        _read(fd, name)
+        read(fd, name)
     return tuple(directory / name for name in names)
 
 
@@ -220,7 +311,7 @@ def inspect_exit(target, name, image, network):
             'started_at': state['StartedAt'], 'finished_at': state['FinishedAt']}
 
 
-def require_created(cid, name, plan, mounts):
+def require_created(cid, name, plan, mounts, cli):
     container, = json.loads(docker(['container', 'inspect', cid]))
     config, host, state = (container[field] for field in ('Config', 'HostConfig', 'State'))
     networks = container['NetworkSettings']['Networks']
@@ -242,6 +333,12 @@ def require_created(cid, name, plan, mounts):
     actual = [(mount['Source'], mount['Destination'], mount['RW']) for mount in container['Mounts']]
     if any(mount['Type'] != 'bind' for mount in container['Mounts']) or sorted(actual) != sorted(mounts):
         raise BoundaryError('created recovery container mounts differ')
+    if plan['schema'] == TRANSPORT_GATE_PLAN:
+        entrypoint, *cmd = runtime_command(plan, cli)
+        if (config.get('Entrypoint'), config.get('Cmd')) != ([entrypoint], cmd):
+            raise BoundaryError('created recovery transport entrypoint differs')
+        if sorted(host.get('ExtraHosts') or []) != transport_hosts(plan['transport_gate']):
+            raise BoundaryError('created recovery transport hosts differ')
 
 
 def terminal_observation(fd, previous_name):
@@ -308,12 +405,18 @@ def run_container(fd, plan, directory, material, java, step_sha, cli, protected,
                                        'network_id': plan['network_id'], 'step_plan_sha256': step_sha,
                                        'request_sha256': plan['inputs']['request']})
     mounts = bind_mounts(directory, material, java, protected)
+    gated = plan['schema'] == TRANSPORT_GATE_PLAN
+    if gated:
+        gate = transport_gate_directory(plan['transport_gate'])
+        mounts.append((str(gate), TRANSPORT_GATE_MOUNT, False))
     cid = _digest(docker(create_args(plan, name, cli, mounts)))
     _publish(fd, name + '-created.json', {'container_id': cid})
-    require_created(cid, name, plan, mounts)
+    require_created(cid, name, plan, mounts, cli)
     if plan['schema'] in ISOLATED_PLANS:
         require_reviewed_network(plan)
-    if deadline - time.monotonic() < 214:
+    if gated:
+        transport_gate_directory(plan['transport_gate'])
+    if deadline - time.monotonic() < 214 + (TRANSPORT_GATE_SECONDS if gated else 0):
         raise BoundaryError('insufficient budget to start the exact recovery container')
     docker(['start', cid])
     wait_budget = deadline - time.monotonic() - 6
