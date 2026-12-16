@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -156,6 +158,134 @@ class NativeRecoveryContainerTest(unittest.TestCase):
                 runner.arguments(plan | {'network_members': invalid}, self.env)
         with self.assertRaisesRegex(BoundaryError, 'exact reviewed container plan'):
             runner.arguments(plan | {'schema': runner.ISOLATED_BRIDGE_PLAN}, self.env)
+
+    def transport_fixture(self):
+        plan, network, _ = self.member_fixture()
+        marker = b'fixture reviewed network ready\n'
+        plan = plan | {'schema': runner.TRANSPORT_GATE_PLAN, 'transport_gate': {
+            'id': '6' * 32, 'marker_sha256': hashlib.sha256(marker).hexdigest(),
+            'hosts': {'mysql.original.test': '203.0.113.20', 'mongo': '203.0.113.30'}}}
+        return plan, network, marker
+
+    def test_v4_requires_reviewed_gate_and_refuses_reuse_or_symlinks(self):
+        parent = self.operation.parent / 'gates'
+        parent.mkdir(mode=0o755)
+        plan, _, marker = self.transport_fixture()
+        gate = plan['transport_gate']
+        directory = parent / gate['id']
+        directory.mkdir(mode=0o755)
+        parent.chmod(0o755)
+        directory.chmod(0o755)
+        if os.geteuid() == 0:  # Container/hosted root cases exercise actual ownership.
+            with patch.object(runner, 'TRANSPORT_GATE_ROOT', parent):
+                self.assertEqual(runner.transport_gate_directory(gate), directory)
+        with patch.object(runner, 'TRANSPORT_GATE_ROOT', parent):
+            for invalid in (gate | {'id': '../elsewhere'}, gate | {'other': True}):
+                with self.subTest(gate=invalid), self.assertRaises(BoundaryError):
+                    runner.transport_gate_directory(invalid)
+            directory.chmod(0o777)
+            with self.assertRaisesRegex(BoundaryError, 'root-owned'):
+                runner.transport_gate_directory(gate)
+            directory.chmod(0o755)
+            if os.geteuid() == 0:
+                (directory / 'ready').write_bytes(marker)
+                with self.assertRaisesRegex(BoundaryError, 'must be empty'):
+                    runner.transport_gate_directory(gate)
+                (directory / 'ready').unlink()
+            directory.rmdir()
+            directory.symlink_to(parent, target_is_directory=True)
+            with self.assertRaisesRegex(BoundaryError, 'root-owned'):
+                runner.transport_gate_directory(gate)
+
+    def test_v4_binds_readonly_gate_and_inspects_exact_gated_entrypoint(self):
+        plan, _, _ = self.transport_fixture()
+        path = self.operation.parent / 'reviewed-gate'
+        with patch.object(runner, 'transport_gate_directory', return_value=path) as gate:
+            *_, cli = runner.arguments(plan, self.env)
+        gate.assert_called_once_with(plan['transport_gate'])
+        mounts = runner.bind_mounts(self.operation, self.inputs, self.java, ())
+        mounts.append((str(path), runner.TRANSPORT_GATE_MOUNT, False))
+        name = 'native-container-' + self.step_sha
+        cmd = runner.create_args(plan, name, cli, mounts)
+        program, *argv = runner.runtime_command(plan, cli)
+        self.assertEqual(cmd[cmd.index('--entrypoint') + 1:], [program, plan['image_id'], *argv])
+        self.assertIn(f'type=bind,src={path},dst={runner.TRANSPORT_GATE_MOUNT},readonly', cmd)
+        hosts = runner.transport_hosts(plan['transport_gate'])
+        self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--add-host'], hosts)
+        created = self.created(self.step_sha, self.cid)
+        created['Config'].update(Entrypoint=[program], Cmd=argv)
+        created['HostConfig']['ExtraHosts'] = hosts
+        created['Mounts'].append(dict(Type='bind', Source=str(path), Destination=runner.TRANSPORT_GATE_MOUNT, RW=False))
+        with patch.object(runner, 'docker', return_value=json.dumps([created])):
+            runner.require_created(self.cid, name, plan, mounts, cli)
+        with patch.object(runner, 'docker', return_value=json.dumps([created | {
+                'HostConfig': created['HostConfig'] | {'ExtraHosts': hosts[:1]}}])):
+            with self.assertRaisesRegex(BoundaryError, 'transport hosts differ'):
+                runner.require_created(self.cid, name, plan, mounts, cli)
+        created['Config']['Cmd'] = argv[2:]
+        with patch.object(runner, 'docker', return_value=json.dumps([created])):
+            with self.assertRaisesRegex(BoundaryError, 'entrypoint differs'):
+                runner.require_created(self.cid, name, plan, mounts, cli)
+
+    def test_v4_rejects_gate_changed_after_create_and_preserves_issued_identity(self):
+        plan, network, _ = self.transport_fixture()
+        path = self.operation.parent / 'reviewed-gate'
+        command, *argv = runner.runtime_command(plan, ['recover'])
+        created = self.created(self.step_sha, self.cid)
+        created['Config'].update(Entrypoint=[command], Cmd=argv)
+        created['HostConfig']['ExtraHosts'] = runner.transport_hosts(plan['transport_gate'])
+        created['Mounts'].append(dict(Type='bind', Source=str(path), Destination=runner.TRANSPORT_GATE_MOUNT, RW=False))
+        replies = [self.cid, json.dumps([created]), json.dumps([network])]
+        with patch.object(runner, 'transport_gate_directory',
+                          side_effect=[path, BoundaryError('transport gate must be empty before container start')]), \
+                patch.object(runner, 'docker', side_effect=replies) as docker:
+            with self.assertRaisesRegex(BoundaryError, 'gate must be empty'):
+                self.run_container(plan=plan)
+        self.assertEqual([call.args[0][0] for call in docker.call_args_list], ['create', 'container', 'network'])
+        name = 'native-container-' + self.step_sha
+        self.assertTrue((self.operation / (name + '-issued.json')).is_file())
+        self.assertEqual(json.loads((self.operation / (name + '-created.json')).read_text()), {'container_id': self.cid})
+        self.assertFalse((self.operation / (name + '-exit.json')).exists())
+
+    def test_v4_rejects_invalid_or_noncanonical_addresses_and_names(self):
+        plan, _, _ = self.transport_fixture()
+        for invalid in ({}, {'mongo': '127.0.0.1', 'mysql': '203.0.113.20'},
+                        {'mongo': '203.0.113.030', 'mysql': '203.0.113.20'},
+                        {'mysql': '::1', 'mongo': '203.0.113.30'},
+                        {'bad,option': '203.0.113.20', 'mongo': '203.0.113.30'},
+                        {'192.0.2.1': '203.0.113.20', 'mongo': '203.0.113.30'}):
+            with self.subTest(hosts=invalid), self.assertRaises(BoundaryError):
+                runner.transport_hosts(plan['transport_gate'] | {'hosts': invalid})
+
+    def test_v4_shell_releases_only_a_late_exact_marker(self):
+        plan, _, payload = self.transport_fixture()
+        marker = self.operation.parent / 'ready'
+        source = runner.TRANSPORT_GATE_SCRIPT.replace('/run/native-recovery-transport/ready', shlex.quote(str(marker)))
+        command = shutil.which('sha256sum')
+        self.assertIsNotNone(command)
+        source = source.replace('/usr/bin/sha256sum', shlex.quote(command))
+        invocation = ['/bin/sh', '-c', source, 'native-recovery-transport', '2',
+                      plan['transport_gate']['marker_sha256'], '/bin/echo', 'native-cli-started']
+        with subprocess.Popen(invocation, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as candidate:
+            # The command would finish immediately if the gate were absent.
+            with self.assertRaises(subprocess.TimeoutExpired):
+                candidate.wait(timeout=0.15)
+            staged = marker.with_name('staged')
+            staged.write_bytes(payload)
+            staged.rename(marker)
+            stdout, stderr = candidate.communicate(timeout=4)
+        self.assertEqual((candidate.returncode, stdout, stderr), (0, b'native-cli-started\n', b''))
+        marker.write_bytes(b'wrong marker')
+        failed = subprocess.run(invocation, capture_output=True, timeout=4)
+        self.assertEqual((failed.returncode, failed.stdout), (78, b''))
+        marker.unlink()
+        staged.write_bytes(payload)
+        marker.symlink_to(staged)
+        failed = subprocess.run(invocation, capture_output=True, timeout=4)
+        self.assertEqual((failed.returncode, failed.stdout), (78, b''))
+        marker.unlink()
+        expired = subprocess.run(invocation, capture_output=True, timeout=4)
+        self.assertEqual((expired.returncode, expired.stdout), (78, b''))
 
     def test_v3_rejects_live_member_or_endpoint_drift(self):
         plan, network, cid = self.member_fixture()
